@@ -1,0 +1,105 @@
+name: Live iOS Simulator Preview
+
+on:
+  workflow_dispatch:
+    inputs:
+      device:
+        description: "Simulator device name"
+        required: false
+        default: "iPhone 16"
+        type: string
+      duration_minutes:
+        description: "Session duration in minutes (cancel run early to save minutes)"
+        required: false
+        default: "15"
+        type: string
+
+jobs:
+  sim-preview:
+    runs-on: macos-latest
+    timeout-minutes: 65
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install tools
+        run: brew install xcodegen cloudflared
+
+      - name: Generate Xcode project
+        working-directory: CaraokePOC
+        run: xcodegen generate
+
+      - name: Boot iOS Simulator
+        id: sim
+        run: |
+          DEVICE_NAME="${{ inputs.device }}"
+          UDID=$(xcrun simctl list devices available -j | python3 -c "
+          import json, sys
+          data = json.load(sys.stdin)['devices']
+          target = sys.argv[1]
+          fallback = None
+          for runtime, devs in sorted(data.items(), reverse=True):
+              if 'iOS' not in runtime:
+                  continue
+              for d in devs:
+                  if not d.get('isAvailable'):
+                      continue
+                  if d['name'] == target:
+                      print(d['udid'])
+                      sys.exit(0)
+                  if fallback is None and 'iPhone' in d['name']:
+                      fallback = d['udid']
+          if fallback:
+              print(fallback)
+          else:
+              sys.exit(1)
+          " "$DEVICE_NAME")
+          echo "udid=$UDID" >> "$GITHUB_OUTPUT"
+          xcrun simctl boot "$UDID"
+          xcrun simctl bootstatus "$UDID" -b
+
+      - name: Build, install, and launch Caraoke
+        working-directory: CaraokePOC
+        run: |
+          UDID="${{ steps.sim.outputs.udid }}"
+          xcodebuild -project Caraoke.xcodeproj -scheme Caraoke \
+            -destination "id=$UDID" \
+            -derivedDataPath .build/sim \
+            CODE_SIGNING_ALLOWED=NO build
+          APP_PATH=$(find .build/sim/Build/Products -name "Caraoke.app" -type d | head -n 1)
+          xcrun simctl install "$UDID" "$APP_PATH"
+          xcrun simctl launch "$UDID" app.caraoke.ios
+
+      - name: Stream simulator via serve-sim + cloudflared
+        run: |
+          UDID="${{ steps.sim.outputs.udid }}"
+          MINS="${{ inputs.duration_minutes }}"
+          npx -y serve-sim "$UDID" --port 3200 > /tmp/serve-sim.log 2>&1 &
+          for i in $(seq 1 30); do
+            curl -sf http://localhost:3200 >/dev/null && break
+            sleep 1
+          done
+
+          cloudflared tunnel --url http://localhost:3200 > /tmp/cloudflared.log 2>&1 &
+          URL=""
+          for i in $(seq 1 30); do
+            URL=$(grep -aoE 'https://[a-zA-Z0-9-]+\.trycloudflare\.com' /tmp/cloudflared.log | head -n 1 || true)
+            [ -n "$URL" ] && break
+            sleep 1
+          done
+
+          if [ -z "$URL" ]; then
+            echo "Failed to obtain tunnel URL"
+            cat /tmp/cloudflared.log
+            cat /tmp/serve-sim.log
+            exit 1
+          fi
+
+          echo "========================================"
+          echo "LIVE SIMULATOR URL: $URL"
+          echo "Session stays open for ${MINS}m (cancel workflow to end early)."
+          echo "========================================"
+          echo "### Live iOS Simulator" >> "$GITHUB_STEP_SUMMARY"
+          echo "- **URL:** $URL" >> "$GITHUB_STEP_SUMMARY"
+          echo "- **Duration:** ${MINS}m (cancel run when done)" >> "$GITHUB_STEP_SUMMARY"
+
+          sleep $((MINS * 60))
