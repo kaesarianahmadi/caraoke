@@ -629,9 +629,11 @@ enum WidgetTheme: String, CaseIterable, Codable {
     }
 }
 
-enum WidgetCoverStyle: String, CaseIterable, Codable {
+enum WidgetCoverStyle: String, CaseIterable, Codable, Identifiable {
     case picture
     case vinyl
+
+    var id: String { rawValue }
 
     var displayName: String {
         switch self {
