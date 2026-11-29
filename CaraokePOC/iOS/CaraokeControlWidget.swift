@@ -2,7 +2,7 @@ import SwiftUI
 import WidgetKit
 import AppIntents
 
-/// Control Center & Lock Screen quick toggle for Live Lyrics (iOS 18+).
+/// Control Center & Lock Screen quick Resync button for Live Lyrics (iOS 18+).
 @available(iOS 18.0, *)
 struct CaraokeControlWidget: ControlWidget {
     var body: some ControlWidgetConfiguration {

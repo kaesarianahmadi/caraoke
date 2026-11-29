@@ -100,6 +100,8 @@ final class AppleMusicSource: NowPlayingSource {
         observers.forEach(NotificationCenter.default.removeObserver)
         observers = []
         lastSnapshot = nil
+        lastArtworkKey = nil
+        lastArtworkData = nil
         player.endGeneratingPlaybackNotifications()
     }
 
@@ -137,11 +139,15 @@ final class AppleMusicSource: NowPlayingSource {
     }
 
     private var lastSnapshot: AppleMusicSnapshot??
+    private var lastArtworkKey: String?
+    private var lastArtworkData: Data?
 
     private func emit() {
         guard let item = player.nowPlayingItem else {
             if lastSnapshot != nil {
                 lastSnapshot = nil
+                lastArtworkKey = nil
+                lastArtworkData = nil
                 subject.send(nil)
             }
             return
@@ -151,7 +157,19 @@ final class AppleMusicSource: NowPlayingSource {
         let time = safePlaybackTime()
         let dur = item.playbackDuration
         let validDuration = (dur.isFinite && dur > 0) ? dur : 0
-        let artworkData = item.artwork?.image(at: CGSize(width: 140, height: 140))?.jpegData(compressionQuality: 0.7)
+
+        // Cache encoded artwork per track identity instead of JPEG-encoding on
+        // the main thread every 1 s poll tick.
+        let artworkKey = "\(item.persistentID)|\(item.title ?? "")|\(item.albumTitle ?? "")"
+        let artworkData: Data?
+        if artworkKey == lastArtworkKey {
+            artworkData = lastArtworkData
+        } else {
+            let encoded = item.artwork?.image(at: CGSize(width: 140, height: 140))?.jpegData(compressionQuality: 0.7)
+            lastArtworkKey = artworkKey
+            lastArtworkData = encoded
+            artworkData = encoded
+        }
 
         let snapshot = AppleMusicSnapshot(
             title: item.title,

@@ -32,5 +32,10 @@
 	<true/>
 	<key>NSSupportsLiveActivitiesFrequentUpdates</key>
 	<true/>
+	<key>UIAppFonts</key>
+	<array>
+		<string>CaraokeTimerMask5.ttf</string>
+		<string>CaraokeTimerMask2.ttf</string>
+	</array>
 </dict>
 </plist>

@@ -40,7 +40,7 @@ enum LyricsFileParser {
             let next = index + 1 < lines.count ? lines[index + 1].start_ms : nil
             guard line.start_ms >= 0, next.map({ $0 > line.start_ms }) ?? true,
                   line.end_ms.map({ end in end >= line.start_ms && (next.map { end <= $0 } ?? true) }) ?? true else { return nil }
-            fullLines.append(LyricLine(startMs: line.start_ms, text: line.text))
+            fullLines.append(LyricLine(startMs: line.start_ms, text: line.text, endMs: line.end_ms))
             let words = line.words ?? []
             let valid = !words.isEmpty && words.count <= 500 &&
                 words.map(\.text).joined() == line.text &&
@@ -54,28 +54,31 @@ enum LyricsFileParser {
                         (word.end_ms.map { $0 >= word.start_ms } ?? true)
                 }
             guard valid else {
-                result.append(LyricLine(startMs: line.start_ms, text: line.text))
+                result.append(LyricLine(startMs: line.start_ms, text: line.text, endMs: line.end_ms))
                 continue
             }
             usedWordTiming = true
             let limit = max(1, maxWords)
             var chunk = ""
             var chunkStart = line.start_ms
+            var chunkEnd: Int? = nil
             var count = 0
             for word in words {
                 let startsWord = chunk.isEmpty || chunk.last?.isWhitespace == true
                 if startsWord && count == limit {
-                    result.append(LyricLine(startMs: chunkStart, text: chunk.trimmingCharacters(in: .whitespacesAndNewlines)))
+                    result.append(LyricLine(startMs: chunkStart, text: chunk.trimmingCharacters(in: .whitespacesAndNewlines), endMs: chunkEnd))
                     chunk = ""
                     chunkStart = word.start_ms
+                    chunkEnd = nil
                     count = 0
                 }
                 if chunk.isEmpty { chunkStart = word.start_ms }
                 if startsWord { count += 1 }
                 chunk += word.text
+                if let we = word.end_ms { chunkEnd = we }
             }
             if !chunk.isEmpty {
-                result.append(LyricLine(startMs: chunkStart, text: chunk.trimmingCharacters(in: .whitespacesAndNewlines)))
+                result.append(LyricLine(startMs: chunkStart, text: chunk.trimmingCharacters(in: .whitespacesAndNewlines), endMs: chunkEnd ?? line.end_ms))
             }
         }
         guard !fullLines.isEmpty, !result.isEmpty,

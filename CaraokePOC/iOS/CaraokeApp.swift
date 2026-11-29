@@ -37,6 +37,7 @@ struct CaraokeApp: App {
             NavigationStack {
                 HomeView(model: model)
             }
+                .environment(\.legibilityWeight, .regular)
                 .preferredColorScheme(preferredScheme)
                 .task { showWelcome = !hasSeenWelcome }
                 .sheet(isPresented: $showWelcome, onDismiss: {
@@ -46,6 +47,7 @@ struct CaraokeApp: App {
                         hasSeenWelcome = true
                         showWelcome = false
                     }
+                    .environment(\.legibilityWeight, .regular)
                 }
         }
         // Activity.request is only legal in the foreground, so a ride left

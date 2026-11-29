@@ -44,7 +44,32 @@ struct WidgetStateFiles: Sendable {
         }
     }
 
+    func readRefreshState() throws -> LiveRefreshState {
+        try decode(LiveRefreshState.self, at: refreshURL) ?? .inactive
+    }
+
+    func writeRefreshState(_ state: LiveRefreshState) throws {
+        try withLock {
+            try encode(state, at: refreshURL)
+        }
+    }
+
+    func readTelemetry() throws -> WidgetRenderTelemetry {
+        try decode(WidgetRenderTelemetry.self, at: telemetryURL) ?? .empty
+    }
+
+    func updateTelemetry(_ update: (inout WidgetRenderTelemetry) -> Void) throws {
+        try withLock {
+            let previous = try readTelemetry()
+            var next = previous
+            update(&next)
+            if next != previous { try encode(next, at: telemetryURL) }
+        }
+    }
+
     private var stateURL: URL { directory.appendingPathComponent("state.json") }
+    private var refreshURL: URL { directory.appendingPathComponent("refresh.json") }
+    private var telemetryURL: URL { directory.appendingPathComponent("telemetry.json") }
     private var covers: URL { directory.appendingPathComponent("covers", isDirectory: true) }
 
     private func readState() throws -> SharedWidgetPayload? {

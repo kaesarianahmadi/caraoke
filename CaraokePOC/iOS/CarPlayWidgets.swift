@@ -34,8 +34,7 @@ private struct CaraokeCarPlayTransport: View {
     /// The hybrid widget drops Previous so its title row gets the width back
     /// and renders un-truncated (user direction, build 66).
     var showPrevious: Bool = true
-    @Environment(\.legibilityWeight) private var legibilityWeight
-    private var bold: Bool { entry.settings.boldText && legibilityWeight != .bold }
+    private var bold: Bool { entry.settings.boldText }
 
     var body: some View {
         HStack(spacing: spacing) {
@@ -103,7 +102,7 @@ private struct CaraokeCarPlayCover: View {
     var body: some View {
         Button(intent: ResyncWidgetIntent()) {
             Group {
-                if let data = entry.artworkData, let image = UIImage(data: data) {
+                if let image = ArtworkImageCache.shared.image(for: entry.artworkData) {
                     Image(uiImage: image).resizable().scaledToFill()
                 } else {
                     ZStack {
@@ -158,8 +157,7 @@ private struct CaraokeCarPlayIdentity: View {
     let titleColor: Color
     let mutedColor: Color
     let titleSize: CGFloat
-    @Environment(\.legibilityWeight) private var legibilityWeight
-    private var bold: Bool { entry.settings.boldText && legibilityWeight != .bold }
+    private var bold: Bool { entry.settings.boldText }
 
     var body: some View {
         VStack(spacing: 1) {
@@ -197,6 +195,8 @@ private struct CaraokeCarPlayChrome<Content: View>: View {
 
     var body: some View {
         content
+            .invalidatableContent()
+            .environment(\.legibilityWeight, .regular)
             .widgetURL(URL(string: "caraoke://lyrics"))
             .containerBackground(for: .widget) {
                 WidgetArtworkBackground(theme: entry.theme, artworkData: entry.artworkData)
@@ -250,7 +250,8 @@ private struct CaraokeCarPlayLyricsWidgetView: View {
                 previousLines: entry.previousLines, upcomingLines: entry.upcomingLines,
                 title: entry.title, artist: entry.artist, status: entry.status,
                 fontSize: 15, foreground: foreground, boldText: entry.settings.boldText,
-                 topInset: entry.status == .expired ? 30 : 0, slideTransitions: true))
+                topInset: entry.status == .expired ? 30 : 0, slideTransitions: true,
+                density: entry.density))
     }
 }
 
@@ -276,34 +277,34 @@ private struct CaraokeCarPlayHybridWidgetView: View {
                     previousLines: entry.previousLines, upcomingLines: entry.upcomingLines,
                     title: entry.title, artist: entry.artist, status: entry.status,
                     fontSize: 15, foreground: fg, boldText: entry.settings.boldText,
-                     topInset: entry.status == .expired ? 30 : 0, slideTransitions: true))
+                    topInset: entry.status == .expired ? 30 : 0, slideTransitions: true,
+                    density: entry.density))
             .frame(maxHeight: .infinity)
             .layoutPriority(1)
             CaraokeCarPlayProgress(progress: entry.progress, tint: fg)
                 .padding(.horizontal, 6)
-            // Compact competitor-style strip: metadata gets one line each and
-            // may ellipsize; it never steals rows from the lyrics.
-            HStack(spacing: 6) {
-                // The full lyrics area already provides a large resync target.
-                CaraokeCarPlayCover(entry: entry, size: 28, minTapTarget: 28, hideResyncGlyph: true)
+            // Compact strip: keep transport buttons slim so track title & artist
+            // stay legible instead of truncating to 2-letter prefixes.
+            HStack(spacing: 5) {
+                CaraokeCarPlayCover(entry: entry, size: 26, minTapTarget: 26, hideResyncGlyph: true)
                 VStack(alignment: .leading, spacing: 0) {
                     Text(entry.title.isEmpty ? "Caraoke" : entry.title)
-                        .font(.system(size: 11, weight: .semibold))
+                        .font(.system(size: 11, weight: entry.settings.boldText ? .semibold : .medium))
                         .lineLimit(1)
                         .truncationMode(.tail)
                     Text(entry.artist)
-                        .font(.system(size: 10))
+                        .font(.system(size: 10, weight: .regular))
                         .foregroundStyle(mutedForeground)
                         .lineLimit(1)
                         .truncationMode(.tail)
                 }
                 .frame(maxWidth: .infinity, alignment: .leading)
-                CaraokeCarPlayTransport(entry: entry, tint: fg, size: 12,
-                    buttonWidth: 44, showPrevious: false)
+                CaraokeCarPlayTransport(entry: entry, tint: fg, size: 13, spacing: 0,
+                    buttonWidth: 30, buttonHeight: 36, showPrevious: false)
             }
             .foregroundStyle(fg)
-            .frame(height: 44)
-            .padding(.horizontal, 4)
+            .frame(height: 36)
+            .padding(.horizontal, 6)
         }
     }
 }

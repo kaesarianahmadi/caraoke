@@ -16,9 +16,10 @@ struct StartRideModeIntent: LiveActivityIntent {
         "Turns on Ride Mode and starts the lyrics Live Activity for whatever plays next."
     )
 
-    func perform() async throws -> some IntentResult {
+    func perform() async throws -> IntentResultContainer<String, Never, Never, Never> {
         await AppModel.shared.startRideSession()
-        return .result()
+        let token = await SharedWidgetStore.beginRefreshSession()
+        return .result(value: String(token), opensIntent: RefreshLyricsIntent(sessionToken: token))
     }
 }
 
@@ -29,30 +30,8 @@ struct StopRideModeIntent: LiveActivityIntent {
     )
 
     func perform() async throws -> some IntentResult {
+        await SharedWidgetStore.endRefreshSession()
         await AppModel.shared.stopRideSession()
-        return .result()
-    }
-}
-
-/// The in-app switch must enter App Intents dispatch, not call `perform()` itself.
-struct SetRideModeIntent: LiveActivityIntent {
-    static let title: LocalizedStringResource = "Set Live Lyrics"
-    static let isDiscoverable = false
-
-    @Parameter(title: "Enabled", default: true) var enabled: Bool
-
-    init() {}
-
-    init(enabled: Bool) {
-        self.enabled = enabled
-    }
-
-    func perform() async throws -> some IntentResult {
-        if enabled {
-            await AppModel.shared.startRideSession()
-        } else {
-            await AppModel.shared.stopRideSession()
-        }
         return .result()
     }
 }

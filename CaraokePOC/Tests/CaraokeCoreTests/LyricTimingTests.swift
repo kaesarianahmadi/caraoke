@@ -1,5 +1,6 @@
 import XCTest
 import Combine
+import Compression
 // Under SwiftPM, CaraokeCore is an imported module. When the Xcode project
 // (project.yml) compiles the same sources into the test bundle directly,
 // there is no separate module — the import is dropped via canImport.
@@ -98,6 +99,55 @@ final class LyricTimingTests: XCTestCase {
         let starts = fixture.lines.map(\.startMs)
         XCTAssertEqual(starts, starts.sorted())
         XCTAssertEqual(Set(starts).count, starts.count)
+    }
+
+    func testEnhancedLRCWordTimingAndCreditFilter() {
+        let raw = """
+        [00:01.00]Producer: Test Studio
+        [00:02.00]作词：测试
+        [00:05.00]<00:05.00>One <00:05.50>two <00:06.00>three <00:06.50>four <00:07.00>five <00:07.50>six
+        [00:10.00]Plain line
+        """
+        let parsed = LRCParser.parseTrack(raw, maxWords: 4)
+        XCTAssertNotNil(parsed)
+        XCTAssertTrue(parsed?.hasWordTiming == true)
+        XCTAssertEqual(parsed?.lines.map(\.text), ["One two three four five six", "Plain line"])
+        XCTAssertEqual(parsed?.compactDisplayLines.map(\.text), ["One two three four", "five six", "Plain line"])
+        XCTAssertEqual(parsed?.compactDisplayLines.map(\.startMs), [5000, 7000, 10000])
+    }
+
+    func testLiveRefreshScheduleAndPersistence() throws {
+        let active = LiveRefreshState(sessionToken: 99)
+        XCTAssertTrue(active.isActive)
+        XCTAssertFalse(LiveRefreshState.inactive.isActive)
+
+        let flip = LiveRefreshSchedule.widgetReloadDecision(
+            previousTrackKey: "A|B", previousLine: "1", previousPlaying: true,
+            currentTrackKey: "C|D", currentLine: "1", currentPlaying: true,
+            elapsedSinceLastReload: 0.2
+        )
+        XCTAssertTrue(flip.reload && flip.allSurfaces)
+
+        let lineWait = LiveRefreshSchedule.widgetReloadDecision(
+            previousTrackKey: "A|B", previousLine: "1", previousPlaying: true,
+            currentTrackKey: "A|B", currentLine: "2", currentPlaying: true,
+            elapsedSinceLastReload: 1.0
+        )
+        XCTAssertFalse(lineWait.reload)
+
+        let lineReady = LiveRefreshSchedule.widgetReloadDecision(
+            previousTrackKey: "A|B", previousLine: "1", previousPlaying: true,
+            currentTrackKey: "A|B", currentLine: "2", currentPlaying: true,
+            elapsedSinceLastReload: 4.0
+        )
+        XCTAssertTrue(lineReady.reload && !lineReady.allSurfaces)
+
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let files = WidgetStateFiles(directory: dir)
+        XCTAssertEqual(try files.readRefreshState(), .inactive)
+        try files.writeRefreshState(active)
+        XCTAssertEqual(try files.readRefreshState(), active)
     }
 
     func testParserSkipsBlankAndMalformedRows() {
@@ -203,6 +253,83 @@ final class LyricTimingTests: XCTestCase {
         _ = await older.value
         XCTAssertEqual(titles, ["new"])
         withExtendedLifetime(subscription) {}
+    }
+
+    func testTrackMatcherMultiArtistAndDiacritics() {
+        XCTAssertEqual(TrackMatcher.primaryArtist("ROSÉ, Bruno Mars"), "ROSÉ")
+        XCTAssertEqual(TrackMatcher.normalizeArtist("ROSÉ, Bruno Mars"), "rose")
+        XCTAssertTrue(TrackMatcher.artistsMatch("ROSÉ, Bruno Mars", "ROSE"))
+        XCTAssertTrue(TrackMatcher.artistsMatch("Feby Putri, Fiersa Besari", "Feby Putri & Fiersa Besari"))
+        XCTAssertTrue(TrackMatcher.titlesMatch("Hati-Hati di Jalan", "Hati Hati di Jalan"))
+        XCTAssertTrue(TrackMatcher.titlesMatch("Don’t Look Back", "Don't Look Back"))
+    }
+
+    func testKRCParserDecodesWordTimingAndStripsCredits() {
+        let sample = """
+        [0,2000]<0,500,0>Song <500,500,0>- <1000,1000,0>Artist
+        [2000,2000]<0,1000,0>Lyrics <1000,1000,0>by：Author
+        [5000,3200]<0,600,0>Hello <600,600,0>world <1200,500,0>from <1700,500,0>Kugou <2200,500,0>word <2700,500,0>sync
+        [12000,2000]<0,1000,0>Second <1000,1000,0>line
+        """
+        let plain = Array(sample.utf8)
+        let cap = max(256, plain.count + 128)
+        var deflated = [UInt8](repeating: 0, count: cap)
+        let count = plain.withUnsafeBytes { src in
+            deflated.withUnsafeMutableBytes { dst in
+                compression_encode_buffer(
+                    dst.bindMemory(to: UInt8.self).baseAddress!, cap,
+                    src.bindMemory(to: UInt8.self).baseAddress!, plain.count,
+                    nil, COMPRESSION_ZLIB
+                )
+            }
+        }
+        var zlib: [UInt8] = [0x78, 0x9C]
+        zlib.append(contentsOf: deflated.prefix(count))
+        zlib.append(contentsOf: [0, 0, 0, 0])
+        let key: [UInt8] = [0x40, 0x47, 0x61, 0x77, 0x5E, 0x32, 0x74, 0x47,
+                            0x51, 0x36, 0x31, 0x2D, 0xCE, 0xD2, 0x6E, 0x69]
+        var payload: [UInt8] = [0x6B, 0x72, 0x63, 0x31]
+        for i in 0..<zlib.count { payload.append(zlib[i] ^ key[i % key.count]) }
+
+        let parsed = KRCParser.parse(base64Content: Data(payload).base64EncodedString(), title: "Song", artist: "Artist")
+        XCTAssertTrue(parsed?.hasWordTiming == true)
+        XCTAssertEqual(parsed?.lines.map(\.text), ["Hello world from Kugou word sync", "Second line"])
+        XCTAssertEqual(parsed?.lines.first?.endMs, 8200)
+        XCTAssertEqual(parsed?.compactDisplayLines.map(\.text), ["Hello world from Kugou", "word sync", "Second line"])
+        XCTAssertEqual(parsed?.compactDisplayLines.map(\.startMs), [5000, 7200, 12000])
+    }
+
+    func testSyncEngineClearsDuringInstrumentalBreak() {
+        let lines = [
+            LRCLine(timeMs: 1_000, text: "First", endMs: 3_000),
+            LRCLine(timeMs: 12_000, text: "Second", endMs: 15_000),
+        ]
+        XCTAssertEqual(SyncEngine.position(atMs: 2_500, lines: lines, durationMs: 30_000, isPlaying: true).currentLine, "First")
+        let gap = SyncEngine.position(atMs: 5_000, lines: lines, durationMs: 30_000, isPlaying: true)
+        XCTAssertNil(gap.currentLine)
+        XCTAssertEqual(gap.previousLines.last, "First")
+        XCTAssertEqual(gap.nextLine, "Second")
+    }
+
+    func testWidgetReloadPolicyAndVinylMotionSettings() throws {
+        var telemetry = WidgetRenderTelemetry.empty
+        WidgetReloadPolicy.noteReloadRequested(&telemetry, nowMs: 1_000)
+        WidgetReloadPolicy.noteReloadRequested(&telemetry, nowMs: 2_000)
+        WidgetReloadPolicy.noteReloadRequested(&telemetry, nowMs: 3_000)
+        XCTAssertEqual(WidgetReloadPolicy.density(for: telemetry, nowMs: 4_000), .focused)
+
+        WidgetReloadPolicy.noteTimelineRendered(&telemetry, nowMs: 10_000)
+        WidgetReloadPolicy.noteReloadRequested(&telemetry, nowMs: 12_000)
+        WidgetReloadPolicy.noteReloadRequested(&telemetry, nowMs: 14_000)
+        WidgetReloadPolicy.noteReloadRequested(&telemetry, nowMs: 16_000)
+        XCTAssertEqual(WidgetReloadPolicy.density(for: telemetry, nowMs: 17_000), .verse)
+
+        WidgetReloadPolicy.noteTimelineRendered(&telemetry, nowMs: 20_000)
+        XCTAssertEqual(WidgetReloadPolicy.density(for: telemetry, nowMs: 21_000), .focused)
+
+        let legacy = Data("{\"theme\":\"pitchBlack\",\"coverStyle\":\"vinyl\",\"boldText\":true,\"debugStamp\":false,\"lyricOffsetMs\":0}".utf8)
+        let decoded = try JSONDecoder().decode(SharedWidgetSettings.self, from: legacy)
+        XCTAssertEqual(decoded.vinylMotion, "static")
     }
 
 }

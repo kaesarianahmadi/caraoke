@@ -24,6 +24,8 @@ struct LyricSnapshot: Equatable, Sendable {
     /// Index of the current line in the track — lets the activity update
     /// policy detect real line changes instead of re-sending on every tick.
     let lineIndex: Int?
+    /// Dominant artwork hex (`RRGGBB`) for subtle song-adaptive Live Activity tinting.
+    let artworkColorHex: String?
 
     init(title: String,
          artist: String,
@@ -37,7 +39,8 @@ struct LyricSnapshot: Equatable, Sendable {
          status: LyricStatus,
          positionMs: Int,
          durationMs: Int? = nil,
-         lineIndex: Int? = nil) {
+         lineIndex: Int? = nil,
+         artworkColorHex: String? = nil) {
         self.title = title
         self.artist = artist
         self.currentLine = currentLine
@@ -51,5 +54,6 @@ struct LyricSnapshot: Equatable, Sendable {
         self.positionMs = positionMs
         self.durationMs = durationMs
         self.lineIndex = lineIndex
+        self.artworkColorHex = artworkColorHex
     }
 }

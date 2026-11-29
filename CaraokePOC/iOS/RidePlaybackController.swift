@@ -4,18 +4,9 @@ import UIKit
 import WidgetKit
 import os
 
-// The REAL playback pipeline, wired end-to-end:
-//
-//   AppleMusicSource ──┐
-//                      ├─ NowPlayingCoordinator ─ SyncEngine ─┬─ UI lines
-//   SpotifySource ─────┘        (arbiter)      (extrapolate)  └─ Live Activity
-//                                        │
-//                         track change → LRCLIBLyricsRepository (cached)
-//
-// Gated behind `RideModeViewModel.useSimulatedPlayback` until Phase C
-// validates the real path on hardware (see research/background-update-
-// strategy.md for the background-update decision this depends on).
-
+/// Real playback pipeline:
+///   AppleMusicSource / SpotifySource → NowPlayingCoordinator → SyncEngine →
+///   UI + on-device Live Activity (`RefreshLyricsIntent`) + Widgets.
 @MainActor
 final class RidePlaybackController: ObservableObject {
 
@@ -26,23 +17,19 @@ final class RidePlaybackController: ObservableObject {
     @Published private(set) var nextLine: String?
     @Published private(set) var upcomingLines: [String] = []
     @Published private(set) var allLines: [LyricLine] = []
-    /// Track identity + playback clock the home screen's player card shows.
     @Published private(set) var trackTitle = ""
     @Published private(set) var trackArtist = ""
-    @Published private(set) var positionMs = 0
-    @Published private(set) var durationMs: Int?
-    /// Cover art for the in-app mini player / lyrics page, plus its average
-    /// colour for the widget background.
     @Published private(set) var artworkData: Data?
     @Published private(set) var artworkColorHex: String?
     @Published private(set) var appleMusicAuthDenied = false
     @Published private(set) var spotifyNeedsAllowlist = false
     @Published private(set) var isPlayerPlaying = false
 
-    /// Active source from engine's anchor
-    var currentSource: MusicSource? { engine.anchor?.source }
+    /// Delivered on 4 Hz sync ticks without triggering `objectWillChange` on
+    /// parent containers — only leaf clock views observe `PlaybackClock`.
+    var onClockTick: ((Int, Int?, LyricStatus) -> Void)?
 
-    /// Lyrics load state — drives the tile's status badge (design states).
+    var currentSource: MusicSource? { engine.anchor?.source }
     private(set) var lyricState: LyricStatus = .idle
 
     private let activity: CaraokeActivityController
@@ -53,102 +40,56 @@ final class RidePlaybackController: ObservableObject {
     private let spotify: SpotifySource
     private let coordinator: NowPlayingCoordinator
     private let engine: SyncEngine
-    private let relay: LyricsRelayClient
     private var cancellables: Set<AnyCancellable> = []
     private var isRunning = false
     private var lyricsFetchTask: Task<Void, Never>?
     private var artworkFetchTask: Task<Void, Never>?
-    /// Last lyric track handed to the relay — re-registration on seek/pause
-    /// reuses its schedule without refetching.
     private var lastTrack: LyricTrack?
-    private var lastRelayStartMs: Int?
-    private var lastRelayIsPlaying: Bool?
-    private var lastRelayRegisterAt: Date?
-    /// A re-registration is triggered when the track's virtual start moves by
-    /// more than this (a real seek). Smaller drift is polling jitter and the
-    /// relay schedule tolerates it; the app-side engine snaps at 2 s.
-    private let relaySeekThresholdMs = 3000
-    /// Seek-jitter coalescing window: while this many seconds pass since the
-    /// last register, a startMoved-only re-registration waits. Play/pause
-    /// flips bypass the window entirely.
-    private let relaySeekCoalesceSeconds: TimeInterval = 5
-    /// Build 42: periodic sync heartbeat to re-anchor the widget when the
-    /// engine's extrapolation drifts too far from reality.
+
+    /// Tracks wall-clock start anchor to detect genuine user seeks (> 3 s)
+    /// and immediately re-anchor widget timelines.
+    private var lastTrackedStartMs: Int?
+    private var lastTrackedIsPlaying: Bool?
+    private let seekThresholdMs = 3000
+
     private var syncHeartbeatTask: Task<Void, Never>?
-    /// Drift beyond this triggers a widget payload rewrite + timeline reload.
     private static let syncDriftThresholdMs = 2000
-    /// Set when a correction must reach the widget even though nothing about
-    /// the track, play state or status changed — the reload gate below only
-    /// opens on a visible change, so a drift correction would otherwise be
-    /// written to the shared store and never picked up.
     private var forceWidgetReload = false
-    /// What the player says plays next, plus its lyrics, resolved on every
-    /// track change and baked into the same widget timeline as the current
-    /// song. Spotify only: MusicKit exposes no public queue.
+
     private var chainedTrack: LyricTrack?
     private var chainedNext: TransportControl.QueuedTrack?
     private var chainTask: Task<Void, Never>?
-    /// The chained song's own cover, fetched from the queue entry's album art.
-    /// Without it the baked tail switches title and artist at the boundary but
-    /// keeps painting the cover of the song that already ended.
     private var chainedArtwork: Data?
     private var chainedArtworkHex: String?
-    /// Boundary diagnostics — the only way to tell "the app stopped reloading"
-    /// from "the reload was throttled", which look identical on screen.
+
     private static let log = Logger(subsystem: "com.caraoke.poc", category: "ride")
-    /// Coalesces rapid reloadAllTimelines calls (lyrics landing, artwork landing,
-    /// queue chain, seek jumps) into a trailing debounce so chronod never
-    /// penalizes the widget with a 70+ second lockout.
     private var pendingWidgetReloadTask: Task<Void, Never>?
     private var pendingReloadKinds: Set<SharedWidgetStore.Kind> = []
     private var lastWidgetReloadDate: Date = .distantPast
-    private let minWidgetReloadInterval: TimeInterval = 1.0
-    private let widgetReloadDebounce: TimeInterval = 0.2
-    /// The `trackStartEpochMs` carried by the last reload that actually
-    /// executed. Drift is measured against *this*, never against the shared
-    /// store — the store is rewritten the moment the app re-anchors, so a
-    /// store-vs-engine comparison reads zero drift even while the widget is
-    /// still rendering a timeline baked from the old anchor. That is what made
-    /// a seek invisible: the payload was corrected and the tile was not.
+    private let minWidgetReloadInterval: TimeInterval = 2.0
+    private let widgetReloadDebounce: TimeInterval = 0.8
     private var lastReloadedTrackStartMs = 0
-    /// What one widget bake contains. Recorded at payload-write time and
-    /// promoted to `reloadedBake` when a reload actually executes — the
-    /// heartbeat self-heals against what the tile was last HANDED, the same
-    /// discipline as `lastReloadedTrackStartMs`.
+
     private struct Bake {
-        /// Date of the bake's last entry (0 when the bake is static — a
-        /// single entry covers nothing to run out of).
         var coverageEndMs = 0
-        /// The bake came back as one static entry while the payload says the
-        /// song is playing — FIX's fallback state, a tile that never slides.
         var staticWhilePlaying = false
-        /// (date ms, lyric line index) per baked entry: "which line does the
-        /// tile show at time T" reads straight off these.
         var stamps: [(dateMs: Int, lineIndex: Int)] = []
     }
     private var pendingBake = Bake()
     private var reloadedBake = Bake()
-    /// Self-heal triggers fire once per episode each (chronod's budget is
-    /// ~40-70 reloads per widget per day; bursts under a second apart earn a
-    /// 70 s penalty box).
     private var selfHealFiredCoverageMs = 0
     private var selfHealFiredStatic = false
     private var selfHealFiredDivergence = false
-    /// Last bold-text value written to the shared widget settings.
     private var lastWidgetBoldText: Bool?
+    private var compactLineIndex: Int? = nil
     private var resyncGeneration: UInt64 = 0
     private var playbackGeneration: UInt64 = 0
 
     init(activity: CaraokeActivityController,
          provider: any LyricsRepository = FallbackLyricsProvider(),
-         spotifyAuth: SpotifyAuth? = nil,
-         relay: LyricsRelayClient? = nil) {
+         spotifyAuth: SpotifyAuth? = nil) {
         self.activity = activity
         self.provider = provider
-        // Created here (MainActor-isolated init) — a default-argument
-        // expression would run in a nonisolated context and fail to call the
-        // @MainActor initializer.
-        self.relay = relay ?? LyricsRelayClient()
         self.apple = AppleMusicSource()
         self.spotifyAuth = spotifyAuth ?? SpotifyAuth()
         self.spotify = SpotifySource(tokenProvider: self.spotifyAuth)
@@ -158,18 +99,7 @@ final class RidePlaybackController: ObservableObject {
             pin: .auto
         )
         self.engine = SyncEngine()
-        // CombineLatest3 emits only after ALL inputs fire at least once — a
-        // gated Spotify source must still announce its idle state or Apple
-        // Music updates would be silently swallowed.
         spotify.emitIdle()
-        // Relay (mechanism #2): the activity's push token + the lyric
-        // schedule together arm the background push session.
-        activity.onPushToken = { [weak self] token in
-            Task { @MainActor [weak self] in self?.relay.setPushToken(token) }
-        }
-        self.relay.onStatus = { [weak activity] message in
-            activity?.onDiagnostic?(message)
-        }
         wire()
     }
 
@@ -187,9 +117,9 @@ final class RidePlaybackController: ObservableObject {
 
     private var lastWidgetIsPlaying: Bool?
     private var lastWidgetStatus: String?
+    private var lastWidgetTrackKey: String?
     private var lastWidgetPausedPositionMs: Int?
     private var lastPlayerPayload: SharedWidgetPayload?
-    /// Track start in wall-clock epoch ms carried by the next widget reload.
     private var trackStartEpochMs = 0
 
     func stop() {
@@ -204,7 +134,6 @@ final class RidePlaybackController: ObservableObject {
         pendingWidgetReloadTask = nil
         pendingReloadKinds = []
         audioKeeper.stop()
-        relay.end()
         clearTrack()
         lyricsFetchTask = nil
         artworkFetchTask = nil
@@ -212,6 +141,7 @@ final class RidePlaybackController: ObservableObject {
         forceWidgetReload = false
         lastWidgetIsPlaying = nil
         lastWidgetStatus = nil
+        lastWidgetTrackKey = nil
         lastWidgetPausedPositionMs = nil
         lastPlayerPayload = nil
         trackStartEpochMs = 0
@@ -222,14 +152,12 @@ final class RidePlaybackController: ObservableObject {
         selfHealFiredStatic = false
         selfHealFiredDivergence = false
         lastWidgetBoldText = nil
-        lastRelayStartMs = nil
-        lastRelayIsPlaying = nil
-        lastRelayRegisterAt = nil
-        trackTitle = ""
-        trackArtist = ""
-        positionMs = 0
-        durationMs = nil
+        lastTrackedStartMs = nil
+        lastTrackedIsPlaying = nil
+        if trackTitle != "" { trackTitle = "" }
+        if trackArtist != "" { trackArtist = "" }
         lyricState = .idle
+        onClockTick?(0, nil, .idle)
         SharedWidgetStore.write(nil, reloadReason: "ride-mode-stop")
     }
 
@@ -242,9 +170,25 @@ final class RidePlaybackController: ObservableObject {
         let clamped = max(-5000, min(5000, ms))
         SharedWidgetStore.updateSettings { $0.lyricOffsetMs = clamped }
         engine.setLyricOffsetMs(clamped)
-        if let track = lastTrack {
-            armRelay(track: track)
+        recordSeekBaseline()
+        forceWidgetReload = true
+        render(engine.positionSubject.value)
+    }
+
+    func tickForRefreshIntent() {
+        guard isRunning else { return }
+        if coordinator.pin != .spotify {
+            apple.refresh()
         }
+        engine.tick()
+    }
+
+    func refreshAppearanceSettings() {
+        lastWidgetBoldText = nil
+        activity.invalidatePolicy()
+        guard isRunning else { return }
+        forceWidgetReload = true
+        engine.tick()
     }
 
     func resync() async {
@@ -268,7 +212,7 @@ final class RidePlaybackController: ObservableObject {
             scheduleWidgetReload(reason: "manual-resync")
             return
         }
-        if let track = lastTrack { armRelay(track: track) }
+        recordSeekBaseline()
         forceWidgetReload = true
         engine.tick()
     }
@@ -287,34 +231,34 @@ final class RidePlaybackController: ObservableObject {
             .store(in: &cancellables)
         apple.authStatusSubject
             .receive(on: DispatchQueue.main)
-            .sink { [weak self] status in self?.appleMusicAuthDenied = (status == .denied) }
+            .sink { [weak self] status in
+                let denied = (status == .denied)
+                if self?.appleMusicAuthDenied != denied { self?.appleMusicAuthDenied = denied }
+            }
             .store(in: &cancellables)
         spotify.availabilityPublisher
             .receive(on: DispatchQueue.main)
-            .sink { [weak self] availability in self?.spotifyNeedsAllowlist = (availability == .needsAllowlist) }
+            .sink { [weak self] availability in
+                let needs = (availability == .needsAllowlist)
+                if self?.spotifyNeedsAllowlist != needs { self?.spotifyNeedsAllowlist = needs }
+            }
             .store(in: &cancellables)
     }
 
-    /// Feeds every arbitrated playback report into the sync engine, and — on
-    /// a real track change — fetches synced lyrics (cached by the provider).
-    /// On the same track it re-arms the relay when the player seeks or
-    /// pauses/resumes (the relay otherwise holds a stale wall-clock schedule
-    /// and overwrites the tile with out-of-sync lines).
-    ///
-    /// An idle report clears the outgoing track rather than treating it as paused.
     private func handle(_ state: NowPlayingState?, retryLyrics: Bool = false) {
         guard isRunning else { return }
         guard let state else {
             guard let previous = engine.anchor else { return }
             clearTrack()
             trackStartEpochMs = 0
+            lastTrackedStartMs = nil
+            lastTrackedIsPlaying = nil
             pendingBake = Bake()
             lastPlayerPayload = nil
-            trackTitle = ""
-            trackArtist = ""
-            positionMs = 0
-            durationMs = nil
+            if trackTitle != "" { trackTitle = "" }
+            if trackArtist != "" { trackArtist = "" }
             lyricState = .idle
+            onClockTick?(0, nil, .idle)
             SharedWidgetStore.write(previous.source == .spotify ? .spotifyIdle : nil)
             scheduleWidgetReload(reason: "playback-idle")
             return
@@ -324,26 +268,30 @@ final class RidePlaybackController: ObservableObject {
         if shouldFetch {
             playbackGeneration &+= 1
             clearTrack()
-            forceWidgetReload = true
             lastWidgetPausedPositionMs = nil
             trackStartEpochMs = 0
+            lastTrackedStartMs = nil
+            lastTrackedIsPlaying = nil
             Self.log.info("track change → \(state.title, privacy: .public)")
             lyricState = .loading
         }
         let gen = playbackGeneration
         engine.apply(state)
         guard shouldFetch else {
-            // Same track: re-register only if a seek or play/pause flip moved the
-            // relay's timeline (the 1 s poll makes this near-instant).
-            if lastTrack != nil {
-                rearmRelayIfNeeded()
-            }
+            reanchorWidgetOnSeekIfNeeded()
             return
         }
+        recordSeekBaseline()
 
-        // Extract artwork: Apple Music supplies raw Data; Spotify provides URL
-        if let data = state.artworkData, let image = UIImage(data: data) {
-            setArtwork(image.widgetArtwork)
+        // Process cover art off the main thread (shared CIContext, zero hitch).
+        if let rawData = state.artworkData {
+            artworkFetchTask = Task { [weak self] in
+                let processed = await Task.detached(priority: .userInitiated) {
+                    ArtworkProcessor.processWidgetArtwork(data: rawData)
+                }.value
+                guard !Task.isCancelled, let self, self.playbackGeneration == gen else { return }
+                self.setArtwork(processed)
+            }
         } else if let url = state.artworkURL {
             artworkFetchTask = Task { [weak self] in
                 guard let artwork = await UIImage.fetchWidgetArtwork(url), !Task.isCancelled else { return }
@@ -358,10 +306,6 @@ final class RidePlaybackController: ObservableObject {
         )
         lyricsFetchTask = Task { [weak self] in
             guard let self else { return }
-            // Transient failures (network, rate limit) retry instead of
-            // downgrading to "No lyrics" — that downgrade wiped mid-song
-            // lyrics on a blip. Three attempts, 5 s apart, cancelled with
-            // the task on track change.
             for attempt in 0..<3 {
                 if Task.isCancelled || self.playbackGeneration != gen { return }
                 let fetched: LyricTrack?
@@ -373,8 +317,6 @@ final class RidePlaybackController: ObservableObject {
                         try? await Task.sleep(for: .seconds(5))
                         continue
                     }
-                    // Out of retries: claim "No lyrics" only when this track
-                    // never had any — last-good lyrics stay on screen.
                     if self.lastTrack == nil {
                         self.lyricState = .noLyrics
                         self.engine.tick()
@@ -383,7 +325,6 @@ final class RidePlaybackController: ObservableObject {
                 }
                 guard !Task.isCancelled, self.playbackGeneration == gen else { return }
                 guard let track = fetched else {
-                    // Definitive: the provider says no synced lyrics exist.
                     if self.lastTrack == nil {
                         self.lyricState = .noLyrics
                         self.engine.tick()
@@ -393,11 +334,12 @@ final class RidePlaybackController: ObservableObject {
                 self.lastTrack = track
                 self.allLines = track.lines
                 self.lyricState = .playing
+                let compact = track.compactDisplayLines
                 self.engine.setLyrics(
-                    track.lines.map { LRCLine(timeMs: $0.startMs, text: $0.text, translation: $0.translation) }
+                    compact.map { LRCLine(timeMs: $0.startMs, text: $0.text, translation: $0.translation, endMs: $0.endMs) }
                 )
-                self.armRelay(track: track)
-                Self.log.info("lyrics landed → \(track.lines.count, privacy: .public) lines, widget write follows")
+                self.recordSeekBaseline()
+                Self.log.info("lyrics landed → \(track.lines.count, privacy: .public) lines (\(compact.count, privacy: .public) compact), widget write follows")
                 self.startChainFetch()
                 return
             }
@@ -415,25 +357,18 @@ final class RidePlaybackController: ObservableObject {
         chainedNext = nil
         chainedArtwork = nil
         chainedArtworkHex = nil
-        artworkData = nil
-        artworkColorHex = nil
-        currentLine = ""
-        currentLineIndex = nil
-        currentTranslation = nil
-        previousLines = []
-        nextLine = nil
-        upcomingLines = []
-        allLines = []
+        if artworkData != nil { artworkData = nil }
+        if artworkColorHex != nil { artworkColorHex = nil }
+        if currentLine != "" { currentLine = "" }
+        if currentLineIndex != nil { currentLineIndex = nil }
+        compactLineIndex = nil
+        if currentTranslation != nil { currentTranslation = nil }
+        if !previousLines.isEmpty { previousLines = [] }
+        if nextLine != nil { nextLine = nil }
+        if !upcomingLines.isEmpty { upcomingLines = [] }
+        if !allLines.isEmpty { allLines = [] }
     }
 
-    /// Asks the player what follows this track and resolves its lyrics, so the
-    /// widget's next timeline carries the song change instead of waiting for a
-    /// wake that iOS is free to refuse (build 56).
-    ///
-    /// Speculative by design: a skip invalidates the guess, and the app's own
-    /// reload on the real track change replaces it. The upside is the case that
-    /// matters on a drive — an uninterrupted song change needs no reload, no
-    /// wake, and no budget at all.
     private func startChainFetch() {
         chainTask?.cancel()
         chainedTrack = nil
@@ -449,11 +384,6 @@ final class RidePlaybackController: ObservableObject {
                                            album: queued.album, durationMs: queued.durationMs)
             guard let next = try? await self.provider.lyrics(for: signature),
                   !Task.isCancelled, !next.lines.isEmpty else { return }
-            // Resolved before the write, not alongside it: the cover is a
-            // second network hop behind the queue call, and the chain's single
-            // reload is the one chance to put it in the payload. Landing it
-            // afterwards would need another reload — exactly the call that gets
-            // starved when the boundary arrives.
             let art = await UIImage.fetchWidgetArtwork(queued.artworkURL)
             guard !Task.isCancelled else { return }
             self.chainedNext = queued
@@ -461,86 +391,49 @@ final class RidePlaybackController: ObservableObject {
             self.chainedArtwork = art?.data
             self.chainedArtworkHex = art?.hex
             Self.log.info("chained next → \(queued.title, privacy: .public) (\(next.lines.count, privacy: .public) lines) art=\(art != nil, privacy: .public)")
-            // The payload now knows the future: rewrite and reload so the
-            // widget picks up a timeline that crosses the boundary on its own.
             self.forceWidgetReload = true
             self.render(self.engine.positionSubject.value)
         }
     }
 
-    /// Arms the background relay with the lyric schedule + the track's
-    /// wall-clock start (anchor.capturedAt - positionMs). The relay client
-    /// holds it until the activity's push token arrives, then POSTs once.
-    private func armRelay(track: LyricTrack) {
+    private func recordSeekBaseline() {
         guard let anchor = engine.anchor else { return }
-        let startEpochMs = Int(anchor.capturedAt.timeIntervalSince1970 * 1000)
-            - anchor.positionMs
-        lastTrack = track
-        lastRelayStartMs = startEpochMs
-        lastRelayIsPlaying = anchor.isPlaying
-        lastRelayRegisterAt = Date()
-        relay.register(
-            trackTitle: anchor.title,
-            trackArtist: anchor.artist,
-            lines: track.lines.map { LRCLine(timeMs: $0.startMs, text: $0.text) },
-            startEpochMs: startEpochMs,
-            durationMs: anchor.durationMs,
-            isPlaying: anchor.isPlaying
-        )
+        lastTrackedStartMs = Int(anchor.capturedAt.timeIntervalSince1970 * 1000)
+            - anchor.positionMs - engine.lyricOffsetMs
+        lastTrackedIsPlaying = anchor.isPlaying
     }
 
-    /// Deduped re-registration: only a real timeline change (seek > 3 s) or a
-    /// play/pause flip POSTs. Flips (pause ↔ resume) are always critical and
-    /// re-register immediately — never rate-limited. Seek drift (startMoved)
-    /// is coalesced by a small window because Spotify's poll can wobble the
-    /// derived start by seconds; the deviation persists in the anchor until a
-    /// register lands, so a real seek still corrects a poll or two later.
-    private func rearmRelayIfNeeded() {
-        guard let anchor = engine.anchor, let track = lastTrack else { return }
+    private func reanchorWidgetOnSeekIfNeeded() {
+        guard let anchor = engine.anchor, lastTrack != nil else { return }
         let startEpochMs = Int(anchor.capturedAt.timeIntervalSince1970 * 1000)
-            - anchor.positionMs
-        let startMoved = lastRelayStartMs.map { abs($0 - startEpochMs) > relaySeekThresholdMs } ?? false
-        let playingChanged = lastRelayIsPlaying != anchor.isPlaying
+            - anchor.positionMs - engine.lyricOffsetMs
+        let startMoved = lastTrackedStartMs.map { abs($0 - startEpochMs) > seekThresholdMs } ?? false
+        let playingChanged = lastTrackedIsPlaying != anchor.isPlaying
         guard startMoved || playingChanged else { return }
-        // Paused timeline is frozen: positionMs doesn't move, so the derived
-        // startEpochMs drifts with capturedAt on every idle poll. A paused →
-        // paused poll has nothing new to tell the relay (the pause flip
-        // already registered the frozen schedule).
-        if !anchor.isPlaying && lastRelayIsPlaying == false { return }
-
-        // A real seek re-anchors the widget *before* the relay's coalescing
-        // window gets a chance to swallow it. That window exists to absorb
-        // Spotify's poll jitter in the relay schedule, and nothing else — while
-        // it also gated the widget reload, a second seek inside five seconds
-        // left the tile rendering a timeline baked from the pre-seek anchor,
-        // with no code path left that could notice. chronod is protected by the
-        // debounce in `scheduleWidgetReload`, not by this.
+        if !anchor.isPlaying && lastTrackedIsPlaying == false { return }
+        lastTrackedStartMs = startEpochMs
+        lastTrackedIsPlaying = anchor.isPlaying
         if startMoved {
             forceWidgetReload = true
             render(engine.positionSubject.value)
         }
-
-        // The seek-jitter coalescing window applies only to startMoved;
-        // play/pause flips pass through immediately.
-        if startMoved, let last = lastRelayRegisterAt,
-           Date().timeIntervalSince(last) < relaySeekCoalesceSeconds {
-            return
-        }
-        armRelay(track: track)
     }
 
-    /// Renders the extrapolated position: UI lines + Live Activity snapshot.
+    /// Renders extrapolated position with strict `!=` deduplication so 4 Hz
+    /// clock ticks never trigger unnecessary SwiftUI layout passes.
     private func render(_ position: LyricsPosition?) {
         guard let position else { return }
-        currentLine = position.currentLine ?? ""
-        currentLineIndex = position.lineIndex
-        currentTranslation = position.currentTranslation
-        previousLines = position.previousLines
-        nextLine = position.nextLine
-        upcomingLines = position.upcomingLines
+        let line = position.currentLine ?? ""
+        if currentLine != line { currentLine = line }
+        compactLineIndex = position.lineIndex
+        let fullIndex = lastTrack?.lineIndex(at: position.positionMs) ?? position.lineIndex
+        if currentLineIndex != fullIndex { currentLineIndex = fullIndex }
+        if currentTranslation != position.currentTranslation { currentTranslation = position.currentTranslation }
+        if previousLines != position.previousLines { previousLines = position.previousLines }
+        if nextLine != position.nextLine { nextLine = position.nextLine }
+        if upcomingLines != position.upcomingLines { upcomingLines = position.upcomingLines }
+
         let anchor = engine.anchor
-        // Design status ladder: fetch in progress → "loading"; fetch failed →
-        // "no lyrics"; otherwise playing / paused from the clock.
         let state: LyricStatus
         switch lyricState {
         case .loading, .noLyrics:
@@ -549,10 +442,18 @@ final class RidePlaybackController: ObservableObject {
             state = position.isPlaying ? .playing : .paused
         }
         lyricState = state
+
+        let title = anchor?.title ?? ""
+        let artist = anchor?.artist ?? ""
+        if trackTitle != title { trackTitle = title }
+        if trackArtist != artist { trackArtist = artist }
+        if isPlayerPlaying != position.isPlaying { isPlayerPlaying = position.isPlaying }
+        onClockTick?(position.positionMs, anchor?.durationMs, state)
+
         let snapshot = LyricSnapshot(
-            title: anchor?.title ?? "",
-            artist: anchor?.artist ?? "",
-            currentLine: position.currentLine ?? "",
+            title: title,
+            artist: artist,
+            currentLine: line,
             currentTranslation: position.currentTranslation,
             previousLines: position.previousLines,
             nextLine: position.nextLine,
@@ -562,52 +463,43 @@ final class RidePlaybackController: ObservableObject {
             status: state,
             positionMs: position.positionMs,
             durationMs: anchor?.durationMs,
-            lineIndex: position.lineIndex
+            lineIndex: position.lineIndex,
+            artworkColorHex: artworkColorHex
         )
-        trackTitle = anchor?.title ?? ""
-        trackArtist = anchor?.artist ?? ""
-        isPlayerPlaying = position.isPlaying
-        self.positionMs = position.positionMs
-        self.durationMs = anchor?.durationMs
         activity.sync(snapshot: snapshot)
         syncWidget(snapshot: snapshot)
     }
 
-    /// Publish and bake only when the timeline cannot infer the change itself.
-    /// Publish loading once with the incoming track's identity, not old lyrics.
     private func syncWidget(snapshot: LyricSnapshot) {
         guard let anchor = engine.anchor else { return }
+        let trackKey = "\(snapshot.title)|\(snapshot.artist)"
+        let trackChanged = trackKey != lastWidgetTrackKey
         let playStateChanged = snapshot.isPlaying != lastWidgetIsPlaying
         let statusChanged = snapshot.status.rawValue != lastWidgetStatus
         let pausedPosition = snapshot.isPlaying ? nil : anchor.positionMs
         let pausedSeek = pausedPosition != lastWidgetPausedPositionMs
         let forced = forceWidgetReload
-        guard playStateChanged || statusChanged || pausedSeek || forced else { return }
+        guard trackChanged || playStateChanged || statusChanged || pausedSeek || forced else { return }
         forceWidgetReload = false
+        lastWidgetTrackKey = trackKey
         lastWidgetIsPlaying = snapshot.isPlaying
         lastWidgetStatus = snapshot.status.rawValue
         lastWidgetPausedPositionMs = pausedPosition
 
-        // Widget settings ride the shared store: the appearance UI owns
-        // `appearance.boldText` in UserDefaults and the widget reads boldText
-        // from here. Written only when the value changes.
-        let boldText = UserDefaults.standard.object(forKey: "appearance.boldText") as? Bool ?? true
+        let boldText = UserDefaults.standard.object(forKey: AppearanceSettings.boldTextKey) as? Bool ?? true
         if boldText != lastWidgetBoldText {
             SharedWidgetStore.updateSettings { $0.boldText = boldText }
             lastWidgetBoldText = boldText
         }
 
-        if snapshot.isPlaying || trackStartEpochMs == 0 || playStateChanged || pausedSeek {
-            trackStartEpochMs = Int(anchor.capturedAt.timeIntervalSince1970 * 1000) - anchor.positionMs
+        if snapshot.isPlaying || trackStartEpochMs == 0 || playStateChanged || pausedSeek || forced {
+            trackStartEpochMs = Int(anchor.capturedAt.timeIntervalSince1970 * 1000)
+                - anchor.positionMs - engine.lyricOffsetMs
         }
 
-        var widgetLines = lastTrack?.lines.map {
+        var widgetLines = lastTrack?.compactDisplayLines.map {
             SharedLyricLine(timeMs: $0.startMs, text: $0.text, translation: $0.translation)
         } ?? []
-        // Chain the song the player says comes next into the same array, offset
-        // by this song's length, so one timeline crosses the boundary with no
-        // reload. Only meaningful when this song's own lines end before the
-        // boundary — otherwise the offsets would land out of order.
         let spanMs = snapshot.durationMs ?? 0
         var nextStartMs = 0
         var nextDurationMs = 0
@@ -616,7 +508,7 @@ final class RidePlaybackController: ObservableObject {
         if let chained = chainedTrack, let queued = chainedNext,
            spanMs > 0, queued.durationMs > 0,
            let lastLine = widgetLines.last, lastLine.timeMs < spanMs {
-            widgetLines += chained.lines.map {
+            widgetLines += chained.compactDisplayLines.map {
                 SharedLyricLine(timeMs: spanMs + $0.startMs, text: $0.text, translation: $0.translation)
             }
             nextStartMs = spanMs
@@ -655,8 +547,6 @@ final class RidePlaybackController: ObservableObject {
         )
         SharedWidgetStore.write(payload)
 
-        // Record what the widget's bake of this payload will contain. The
-        // heartbeat self-heals against the last reload request, not the store.
         let baked = WidgetTimelineBuilder.entries(for: payload, now: Date(), includeOutro: true)
         var stamps: [(dateMs: Int, lineIndex: Int)] = []
         for entry in baked {
@@ -686,12 +576,6 @@ final class RidePlaybackController: ObservableObject {
         Self.log.notice("widget reload scheduled: lines=\(widgetLines.count, privacy: .public) chain=\(nextStartMs, privacy: .public) forced=\(forced, privacy: .public)")
     }
 
-    // MARK: - Widget reload coalescing (Build 57)
-    //
-    // iOS chronod throttles aggressively when reloadAllTimelines() is called in
-    // bursts (< 1 s apart), placing the widget into a 70+ second penalty box
-    // where all reloads are ignored. We coalesce rapid triggers (lyrics landing,
-    // artwork landing, queue chain, and seeks) through a trailing debounce.
     private func scheduleWidgetReload(reason: String, kinds: Set<SharedWidgetStore.Kind> = Set(SharedWidgetStore.Kind.allCases)) {
         pendingReloadKinds.formUnion(kinds)
         pendingWidgetReloadTask?.cancel()
@@ -711,11 +595,6 @@ final class RidePlaybackController: ObservableObject {
             guard !Task.isCancelled else { return }
             self.lastWidgetReloadDate = Date()
             self.pendingWidgetReloadTask = nil
-            // Record the anchor this reload carries. The sync heartbeat measures
-            // the engine against *this* value — what the widget was last
-            // actually handed — because nothing else in the process can see
-            // whether a timeline that was written ever became one that renders.
-            // The bake rides along for the same reason.
             self.lastReloadedTrackStartMs = self.trackStartEpochMs
             self.reloadedBake = self.pendingBake
             let kinds = self.pendingReloadKinds
@@ -725,23 +604,15 @@ final class RidePlaybackController: ObservableObject {
         }
     }
 
-    // MARK: - Artwork
-
     private func setArtwork(_ artwork: (data: Data, hex: String?)?) {
         guard let artwork else { return }
-        artworkData = artwork.data
-        artworkColorHex = artwork.hex
+        if artworkData != artwork.data { artworkData = artwork.data }
+        if artworkColorHex != artwork.hex { artworkColorHex = artwork.hex }
+        activity.invalidatePolicy()
         forceWidgetReload = true
         render(engine.positionSubject.value)
     }
 
-    // MARK: - Sync heartbeat (Build 42)
-
-    /// Every 15 s while playing, check if the widget-extrapolated position
-    /// has drifted more than 2 s from the engine anchor. If so, force a
-    /// widget payload rewrite + timeline reload to re-sync. The same beat
-    /// runs the bounded self-heal below, which is what un-freezes a CarPlay
-    /// tile whose baked timeline ran out or arrived stale.
     private func startSyncHeartbeat() {
         syncHeartbeatTask?.cancel()
         syncHeartbeatTask = Task { [weak self] in
@@ -749,21 +620,11 @@ final class RidePlaybackController: ObservableObject {
                 try? await Task.sleep(for: .seconds(15))
                 guard !Task.isCancelled, let self, let anchor = self.engine.anchor, anchor.isPlaying else { continue }
                 self.selfHealWidgetTimeline()
-                // Both sides are track anchors, so this is engine-vs-widget and
-                // not the app against itself. Reading `SharedWidgetStore` here
-                // measured a payload the app had already re-anchored the instant
-                // it noticed the seek — a stale tile and a correct one produced
-                // the same number, which is why a skip never registered as a
-                // desync. `lastReloadedTrackStartMs` only advances when a reload
-                // actually executes, so anything the reload gate or the seek
-                // coalescer dropped shows up here as real drift.
-                let engineStartMs = Int(anchor.capturedAt.timeIntervalSince1970 * 1000) - anchor.positionMs
+                let engineStartMs = Int(anchor.capturedAt.timeIntervalSince1970 * 1000)
+                    - anchor.positionMs - self.engine.lyricOffsetMs
                 let widgetStartMs = self.lastReloadedTrackStartMs
                 guard widgetStartMs > 0 else { continue }
                 if abs(engineStartMs - widgetStartMs) > Self.syncDriftThresholdMs {
-                    // Without this the corrected payload is written and the
-                    // reload gate below refuses it — the drift fix never
-                    // reached the tile.
                     self.forceWidgetReload = true
                     Self.log.notice("widget anchor stale by \(engineStartMs - widgetStartMs, privacy: .public)ms → forcing widget reload")
                     self.render(self.engine.positionSubject.value)
@@ -772,19 +633,12 @@ final class RidePlaybackController: ObservableObject {
         }
     }
 
-    /// Bounded self-healing reloads — the fix for "the widget shows one
-    /// picture and never slides". A baked timeline advances on its own until
-    /// it runs out, and on the CarPlay host the `.after` refill does not
-    /// always arrive. Three repairs on the 15 s beat, each firing at most
-    /// once per episode so chronod's daily budget survives: the delivered
-    /// bake is about to run out, it came back static while playing, or the
-    /// tile's line has diverged from the app's by more than one.
     private func selfHealWidgetTimeline() {
         let nowMs = Int(Date().timeIntervalSince1970 * 1000)
         let bake = reloadedBake
         if !bake.staticWhilePlaying { selfHealFiredStatic = false }
         let shownLine = bake.stamps.last(where: { $0.dateMs <= nowMs })?.lineIndex ?? -1
-        let diverged = abs((currentLineIndex ?? -1) - shownLine) > 1
+        let diverged = abs((compactLineIndex ?? -1) - shownLine) > 1
         if !diverged { selfHealFiredDivergence = false }
 
         let cause: String
@@ -797,7 +651,7 @@ final class RidePlaybackController: ObservableObject {
             cause = "static entry while playing"
         } else if diverged, !selfHealFiredDivergence {
             selfHealFiredDivergence = true
-            cause = "line divergence app \(currentLineIndex ?? -1) vs tile \(shownLine)"
+            cause = "line divergence app \(compactLineIndex ?? -1) vs tile \(shownLine)"
         } else {
             return
         }

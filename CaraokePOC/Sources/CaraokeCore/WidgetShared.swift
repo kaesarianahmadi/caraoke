@@ -162,17 +162,21 @@ struct SharedWidgetSettings: Codable, Sendable, Equatable {
     var debugStamp: Bool
     /// Global Bluetooth / CarPlay lyric timing offset in milliseconds.
     var lyricOffsetMs: Int
+    /// Home Screen medium widget vinyl motion mode (`static`, `step1Hz`, `smooth4Hz`).
+    var vinylMotion: String
 
     init(theme: String = "artwork",
          coverStyle: String = "vinyl",
          boldText: Bool = true,
          debugStamp: Bool = false,
-         lyricOffsetMs: Int = 0) {
+         lyricOffsetMs: Int = 0,
+         vinylMotion: String = "static") {
         self.theme = theme
         self.coverStyle = coverStyle
         self.boldText = boldText
         self.debugStamp = debugStamp
         self.lyricOffsetMs = lyricOffsetMs
+        self.vinylMotion = vinylMotion
     }
 
     /// Hand-written so a settings blob written before a field existed still
@@ -187,6 +191,7 @@ struct SharedWidgetSettings: Codable, Sendable, Equatable {
         boldText = try container.decodeIfPresent(Bool.self, forKey: .boldText) ?? true
         debugStamp = try container.decodeIfPresent(Bool.self, forKey: .debugStamp) ?? false
         lyricOffsetMs = try container.decodeIfPresent(Int.self, forKey: .lyricOffsetMs) ?? 0
+        vinylMotion = try container.decodeIfPresent(String.self, forKey: .vinylMotion) ?? "static"
     }
 }
 

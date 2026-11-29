@@ -24,6 +24,7 @@ struct CaraokeWidgetEntry: TimelineEntry {
     /// Cover opacity for this entry — below 1 while a resync pulses.
     let resyncPulse: Double
     let settings: SharedWidgetSettings
+    var density: WidgetDisplayDensity = .focused
     /// Diagnostics burned into the rendered tile. Nil unless the tester turned
     /// on `SharedWidgetSettings.debugStamp`. Read it off the car screen to tell
     /// a short bake from a stalled CarPlay from reload churn — see the doc
@@ -137,13 +138,21 @@ struct CaraokeWidgetProvider: TimelineProvider {
     func getTimeline(in context: Context, completion: @escaping (Timeline<CaraokeWidgetEntry>) -> Void) {
         Task {
             let settings = await SharedWidgetStore.readSettings()
+            let density: WidgetDisplayDensity
+            if !playerOnly {
+                density = await SharedWidgetStore.readDisplayDensity()
+                await SharedWidgetStore.recordTimelineRendered()
+            } else {
+                density = .focused
+            }
             guard let payload = await SharedWidgetStore.read() else {
                 completion(idleTimeline(retry: false, settings: settings))
                 return
             }
-            // An expired track or idle Spotify session can repair itself.
-            guard payload.title.isEmpty || WidgetTimelineBuilder.isExpired(payload: payload, now: Date()) else {
-                completion(timeline(for: payload, settings: settings))
+            // An expired track, stuck loading payload, or idle Spotify session can repair itself.
+            let stuckLoading = payload.status == LyricStatus.loading.rawValue && payload.lines.isEmpty
+            guard payload.title.isEmpty || stuckLoading || WidgetTimelineBuilder.isExpired(payload: payload, now: Date()) else {
+                completion(timeline(for: payload, settings: settings, density: density))
                 return
             }
             let started = Date()
@@ -151,11 +160,13 @@ struct CaraokeWidgetProvider: TimelineProvider {
             Self.log.notice("getTimeline self-fetch took=\(Date().timeIntervalSince(started), privacy: .public)s")
             switch outcome {
             case .updated(let current):
-                completion(timeline(for: current, settings: settings))
-            case .idle, .unavailable:
+                completion(timeline(for: current, settings: settings, density: density))
+            case .idle:
+                completion(idleTimeline(retry: true, settings: settings))
+            case .unavailable:
                 let current = await SharedWidgetStore.read()
                 if let current, !current.title.isEmpty {
-                    completion(timeline(for: current, settings: settings))
+                    completion(timeline(for: current, settings: settings, density: density))
                 } else {
                     completion(idleTimeline(retry: current != nil, settings: settings))
                 }
@@ -169,7 +180,9 @@ struct CaraokeWidgetProvider: TimelineProvider {
 
     /// Builds the timeline for a payload, choosing a reload policy that always
     /// leaves the widget a way back to correct lyrics.
-    private func timeline(for payload: SharedWidgetPayload, settings: SharedWidgetSettings) -> Timeline<CaraokeWidgetEntry> {
+    private func timeline(for payload: SharedWidgetPayload,
+                          settings: SharedWidgetSettings,
+                          density: WidgetDisplayDensity = .focused) -> Timeline<CaraokeWidgetEntry> {
         let now = Date()
         let built = playerOnly
             ? WidgetTimelineBuilder.playerEntries(for: payload, now: now)
@@ -196,6 +209,7 @@ struct CaraokeWidgetProvider: TimelineProvider {
             entry(from: item,
                   payload: payload,
                   settings: settings,
+                  density: density,
                   debug: stamp.map { s in
                       WidgetDebugStamp(index: index,
                                         total: s.total,
@@ -244,7 +258,7 @@ struct CaraokeWidgetProvider: TimelineProvider {
         } else {
             policy = .atEnd
         }
-        Self.log.notice("timeline entries=\(entries.count, privacy: .public) covered=\(covered, privacy: .public) policy=\(String(describing: policy), privacy: .public)")
+        Self.log.notice("timeline entries=\(entries.count, privacy: .public) covered=\(covered, privacy: .public) density=\(density.rawValue, privacy: .public) policy=\(String(describing: policy), privacy: .public)")
 
         return Timeline(entries: entries.isEmpty ? [idleEntry(settings: settings)] : entries, policy: policy)
     }
@@ -252,6 +266,7 @@ struct CaraokeWidgetProvider: TimelineProvider {
     private func entry(from built: WidgetTimelineEntry,
                        payload: SharedWidgetPayload,
                        settings: SharedWidgetSettings,
+                       density: WidgetDisplayDensity = .focused,
                        debug: WidgetDebugStamp? = nil) -> CaraokeWidgetEntry {
         // `expired` is per-entry, not per-payload: the payload is what the app
         // last knew, and this entry is the one dated past the end of it.
@@ -281,6 +296,7 @@ struct CaraokeWidgetProvider: TimelineProvider {
             artworkColorHex: cover.hex,
             resyncPulse: built.resyncPulse,
             settings: settings,
+            density: density,
             debugStamp: debug
         )
     }
@@ -352,6 +368,8 @@ struct CaraokeWidgetEntryView: View {
                 }
             }
         }
+        .invalidatableContent()
+        .environment(\.legibilityWeight, .regular)
     }
 }
 

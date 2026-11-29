@@ -3,25 +3,32 @@ import Combine
 import os
 import UIKit
 
-/// The ride controller: owns Ride Mode state and the Live Activity.
-///
-/// Two playback paths behind `useSimulatedPlayback`:
-/// - **Simulated (current, default):** the fake 1-second clock walks the
-///   bundled demo fixture — the proof-of-concept path that works everywhere.
-/// - **Real:** `RidePlaybackController` drives Apple Music/Spotify →
-///   arbiter → sync engine → LRCLIB lyrics → Live Activity. The flag flips
-///   after Phase C validates the real path on hardware (background-update
-///   decision, see research/background-update-strategy.md).
+/// Isolated high-frequency playback clock (4 Hz) so progress bars and rolling
+/// timers update smoothly without invalidating full `HomeView` / `LyricsPageView` trees.
+@MainActor
+final class PlaybackClock: ObservableObject {
+    @Published private(set) var positionMs: Int = 0
+    @Published private(set) var durationMs: Int?
+
+    var progress: Double {
+        guard let durationMs, durationMs > 0 else { return 0 }
+        return max(0, min(1, Double(positionMs) / Double(durationMs)))
+    }
+
+    func update(positionMs: Int, durationMs: Int?) {
+        if self.positionMs != positionMs { self.positionMs = positionMs }
+        if self.durationMs != durationMs { self.durationMs = durationMs }
+    }
+
+    func reset() {
+        update(positionMs: 0, durationMs: nil)
+    }
+}
+
+/// The ride controller: owns Ride Mode state, cached artwork/palette, and Live Activity.
 @MainActor
 final class RideModeViewModel: ObservableObject {
 
-    /// Phase C: real playback path is LIVE (Apple Music/Spotify → arbiter →
-    /// sync engine → LRCLIB → Live Activity). The simulated demo clock is OFF
-    /// because the user's locked-phone test proved iOS suspends the app process
-    /// at ~30 s — the same suspension hits the simulated path, so the demo is
-    /// no longer a useful stand-in for the driving case (see research/
-    /// background-update-strategy.md: mechanism #2 relay is required; its
-    /// infra needs an APNs push key + a relay host, both user-supplied).
     static let useSimulatedPlayback = false
 
     @Published private(set) var isOn = false
@@ -35,30 +42,24 @@ final class RideModeViewModel: ObservableObject {
     @Published private(set) var nextLine: String?
     @Published private(set) var upcomingLines: [String] = []
     @Published private(set) var allLines: [LyricLine] = []
-    /// Now-playing identity + clock, bridged from the real playback pipeline
-    /// so the home screen's player card matches the Lock Screen tile.
     @Published private(set) var trackTitle = ""
     @Published private(set) var trackArtist = ""
-    @Published private(set) var positionMs = 0
-    @Published private(set) var durationMs: Int?
     @Published private(set) var lyricStatus: LyricStatus = .idle
-    /// Cover art of the current track — the mini player and the lyrics page.
     @Published private(set) var artworkData: Data?
-
-    /// Cached by the playback controller when the artwork changes.
+    @Published private(set) var artworkImage: UIImage?
     @Published private(set) var artworkColorHex: String?
+    @Published private(set) var artworkPalette: ArtworkPalette = .stageDefault
     @Published private(set) var appleMusicAuthDenied = false
     @Published private(set) var spotifyNeedsAllowlist = false
     @Published private(set) var isPlayerPlaying = false
     @Published private(set) var lyricOffsetMs: Int = 0
 
-    // Home screen bindings (design states A–D).
+    /// Isolated 4 Hz clock — observed only by progress bars & rolling time readouts.
+    let clock = PlaybackClock()
 
-    /// Player-card progress 0–1 (from the pipeline anchor; demo = derived).
-    var progress: Double {
-        guard let durationMs, durationMs > 0 else { return 0 }
-        return min(1, Double(positionMs) / Double(durationMs))
-    }
+    var positionMs: Int { clock.positionMs }
+    var durationMs: Int? { clock.durationMs }
+    var progress: Double { clock.progress }
 
     public enum ActiveMusicSource: String {
         case appleMusic
@@ -83,27 +84,20 @@ final class RideModeViewModel: ObservableObject {
         }
     }
 
-    /// Mutually exclusive active source indicators (prevents both showing active)
     var appleMusicConnected: Bool {
         switch activeSource {
-        case .appleMusic:
-            return true
-        case .spotify:
-            return false
-        case .auto:
-            return !spotifyConnected
+        case .appleMusic: return true
+        case .spotify: return false
+        case .auto: return !spotifyConnected
         }
     }
 
     var spotifyConnected: Bool {
         guard spotifyAuth.isConnected else { return false }
         switch activeSource {
-        case .spotify:
-            return true
-        case .appleMusic:
-            return false
-        case .auto:
-            return realPlayback.currentSource == .spotify
+        case .spotify: return true
+        case .appleMusic: return false
+        case .auto: return realPlayback.currentSource == .spotify
         }
     }
 
@@ -118,57 +112,53 @@ final class RideModeViewModel: ObservableObject {
         Analytics.signal("playback_source", parameters: ["type": typeStr])
     }
 
-    /// Single SpotifyAuth for Settings + pipeline. Exposed read-only.
     let spotifyAuth = SpotifyAuth()
 
-    /// Non-nil when the Live Activities gate is blocking (design state D):
-    /// authorization denied at the system level.
     var liveActivityGateMessage: String? {
         guard activity.authorizationDenied else { return nil }
         return "Live Lyrics is off"
     }
 
-    /// Ride Mode survives a relaunch: the widget can open the app long after
-    /// iOS suspended it, and the lyrics page must not come up empty.
     private static let rideModeKey = "caraoke_ride_mode"
     private var playbackStarted = false
     private var rideModel = RideModeModel()
     private let track = DemoLyrics.track
     private let activity = CaraokeActivityController()
     private var clockTask: Task<Void, Never>?
+    private var artworkDecodeTask: Task<Void, Never>?
     private lazy var realPlayback = RidePlaybackController(activity: activity, spotifyAuth: spotifyAuth)
     private var playbackCancellables: Set<AnyCancellable> = []
     private var authCancellables: Set<AnyCancellable> = []
 
-    /// 1 tick per second simulates playback; lyrics advance by their own
-    /// timestamps. (The real path reads the player's position instead.)
     private let tickInterval: Duration = .seconds(1)
 
     var isPlaying: Bool { isOn }
-
-    /// True when the active source is actually playing (drives the in-app
-    /// transport icon — `isOn` is Ride Mode, not playback).
     var isPlaybackActive: Bool { isPlayerPlaying || lyricStatus == .playing }
 
     func adjustLyricOffset(by deltaMs: Int) {
         let next = max(-5000, min(5000, lyricOffsetMs + deltaMs))
+        guard next != lyricOffsetMs else { return }
         lyricOffsetMs = next
         realPlayback.setLyricOffsetMs(next)
     }
 
-    func resetLyricOffset() {
-        lyricOffsetMs = 0
-        realPlayback.setLyricOffsetMs(0)
+    func setLyricOffset(to ms: Int) {
+        let clamped = max(-5000, min(5000, ms))
+        guard clamped != lyricOffsetMs else { return }
+        lyricOffsetMs = clamped
+        realPlayback.setLyricOffsetMs(clamped)
     }
 
-    /// In-app transport: same routing as the widget / Live Activity buttons,
-    /// so the app never drives the wrong player either.
+    func resetLyricOffset() {
+        setLyricOffset(to: 0)
+    }
+
     func transport(_ action: TransportAction) async {
         let source: String?
         switch activeSource {
         case .spotify: source = "spotify"
         case .appleMusic: source = "appleMusic"
-        case .auto: source = nil // let the running pipeline decide
+        case .auto: source = nil
         }
         let outcome = await TransportControl.perform(action, source: source, isPlaying: isPlaybackActive)
         switch outcome {
@@ -179,24 +169,18 @@ final class RideModeViewModel: ObservableObject {
         }
     }
 
-    /// Last transport failure message, shown as a brief overlay on the
-    /// lyrics page so the user knows why nothing happened.
     @Published var transportError: String?
-
-    /// Ride length across all rides (for the Settings screen).
     var totalRideMs: Int { rideModel.totalRideMs }
 
     init() {
-        // Diagnostics (why the activity did/didn't appear) go to the console
-        // log — the locked Home design has no diagnostic line.
         activity.onDiagnostic = { message in
             Logger(subsystem: "com.caraoke.poc", category: "ride").notice("\(message, privacy: .public)")
         }
         activity.onAvailabilityChange = { [weak self] isActive, issue in
-            self?.hasActiveActivity = isActive
-            self?.liveActivityIssue = issue
+            guard let self else { return }
+            if self.hasActiveActivity != isActive { self.hasActiveActivity = isActive }
+            if self.liveActivityIssue != issue { self.liveActivityIssue = issue }
         }
-        // Re-publish object changes when Spotify auth changes.
         spotifyAuth.objectWillChange
             .sink { [weak self] _ in self?.objectWillChange.send() }
             .store(in: &authCancellables)
@@ -211,128 +195,163 @@ final class RideModeViewModel: ObservableObject {
     }
 
     private func bindPlayback() {
+        realPlayback.onClockTick = { [weak self] positionMs, durationMs, status in
+            guard let self, self.isOn else { return }
+            self.clock.update(positionMs: positionMs, durationMs: durationMs)
+            if self.lyricStatus != status { self.lyricStatus = status }
+        }
+
         realPlayback.$currentLine
+            .removeDuplicates()
             .receive(on: RunLoop.main)
             .sink { [weak self] val in
-                guard let self, self.isOn else { return }
+                guard let self, self.isOn, self.currentLine != val else { return }
                 self.currentLine = val
             }
             .store(in: &playbackCancellables)
 
         realPlayback.$currentLineIndex
+            .removeDuplicates()
             .receive(on: RunLoop.main)
             .sink { [weak self] val in
-                guard let self, self.isOn else { return }
+                guard let self, self.isOn, self.currentLineIndex != val else { return }
                 self.currentLineIndex = val
             }
             .store(in: &playbackCancellables)
 
         realPlayback.$currentTranslation
+            .removeDuplicates()
             .receive(on: RunLoop.main)
             .sink { [weak self] val in
-                guard let self, self.isOn else { return }
+                guard let self, self.isOn, self.currentTranslation != val else { return }
                 self.currentTranslation = val
             }
             .store(in: &playbackCancellables)
 
         realPlayback.$previousLines
+            .removeDuplicates()
             .receive(on: RunLoop.main)
             .sink { [weak self] val in
-                guard let self, self.isOn else { return }
+                guard let self, self.isOn, self.previousLines != val else { return }
                 self.previousLines = val
             }
             .store(in: &playbackCancellables)
+
         realPlayback.$nextLine
+            .removeDuplicates()
             .receive(on: RunLoop.main)
             .sink { [weak self] val in
-                guard let self, self.isOn else { return }
+                guard let self, self.isOn, self.nextLine != val else { return }
                 self.nextLine = val
             }
             .store(in: &playbackCancellables)
 
         realPlayback.$upcomingLines
+            .removeDuplicates()
             .receive(on: RunLoop.main)
             .sink { [weak self] val in
-                guard let self, self.isOn else { return }
+                guard let self, self.isOn, self.upcomingLines != val else { return }
                 self.upcomingLines = val
             }
             .store(in: &playbackCancellables)
 
         realPlayback.$allLines
+            .removeDuplicates()
             .receive(on: RunLoop.main)
             .sink { [weak self] val in
-                guard let self, self.isOn else { return }
+                guard let self, self.isOn, self.allLines != val else { return }
                 self.allLines = val
             }
             .store(in: &playbackCancellables)
 
         realPlayback.$trackTitle
+            .removeDuplicates()
             .receive(on: RunLoop.main)
             .sink { [weak self] val in
-                guard let self, self.isOn else { return }
+                guard let self, self.isOn, self.trackTitle != val else { return }
                 self.trackTitle = val
             }
             .store(in: &playbackCancellables)
 
         realPlayback.$trackArtist
+            .removeDuplicates()
             .receive(on: RunLoop.main)
             .sink { [weak self] val in
-                guard let self, self.isOn else { return }
+                guard let self, self.isOn, self.trackArtist != val else { return }
                 self.trackArtist = val
             }
             .store(in: &playbackCancellables)
 
-        realPlayback.$positionMs
-            .receive(on: RunLoop.main)
-            .sink { [weak self] val in
-                guard let self, self.isOn else { return }
-                self.positionMs = val
-                self.lyricStatus = self.realPlayback.lyricState
-            }
-            .store(in: &playbackCancellables)
-
-        realPlayback.$durationMs
-            .receive(on: RunLoop.main)
-            .sink { [weak self] val in
-                guard let self, self.isOn else { return }
-                self.durationMs = val
-            }
-            .store(in: &playbackCancellables)
-
         realPlayback.$artworkData
+            .removeDuplicates()
             .receive(on: RunLoop.main)
             .sink { [weak self] val in
-                self?.artworkData = val
+                guard let self else { return }
+                self.updateArtwork(data: val, hex: self.realPlayback.artworkColorHex)
             }
             .store(in: &playbackCancellables)
 
         realPlayback.$artworkColorHex
+            .removeDuplicates()
             .receive(on: RunLoop.main)
             .sink { [weak self] val in
-                self?.artworkColorHex = val
+                guard let self, self.artworkColorHex != val else { return }
+                self.artworkColorHex = val
+                if self.artworkImage == nil {
+                    self.artworkPalette = ArtworkPalette.fallback(hex: val)
+                }
             }
             .store(in: &playbackCancellables)
 
         realPlayback.$appleMusicAuthDenied
+            .removeDuplicates()
             .receive(on: RunLoop.main)
             .sink { [weak self] val in
-                self?.appleMusicAuthDenied = val
+                guard let self, self.appleMusicAuthDenied != val else { return }
+                self.appleMusicAuthDenied = val
             }
             .store(in: &playbackCancellables)
 
         realPlayback.$spotifyNeedsAllowlist
+            .removeDuplicates()
             .receive(on: RunLoop.main)
             .sink { [weak self] val in
-                self?.spotifyNeedsAllowlist = val
+                guard let self, self.spotifyNeedsAllowlist != val else { return }
+                self.spotifyNeedsAllowlist = val
             }
             .store(in: &playbackCancellables)
 
         realPlayback.$isPlayerPlaying
+            .removeDuplicates()
             .receive(on: RunLoop.main)
             .sink { [weak self] val in
-                self?.isPlayerPlaying = val
+                guard let self, self.isPlayerPlaying != val else { return }
+                self.isPlayerPlaying = val
             }
             .store(in: &playbackCancellables)
+    }
+
+    private func updateArtwork(data: Data?, hex: String?) {
+        artworkDecodeTask?.cancel()
+        if artworkData != data { artworkData = data }
+        guard let data, !data.isEmpty else {
+            if artworkImage != nil { artworkImage = nil }
+            let fallback = ArtworkPalette.fallback(hex: hex)
+            if artworkPalette != fallback { artworkPalette = fallback }
+            return
+        }
+        artworkDecodeTask = Task { [weak self] in
+            let extracted = await Task.detached(priority: .userInitiated) {
+                ArtworkProcessor.decodeAndExtract(data: data, fallbackHex: hex)
+            }.value
+            guard !Task.isCancelled, let self, self.artworkData == data else { return }
+            if let extracted {
+                self.artworkImage = extracted.image
+                if self.artworkPalette != extracted.palette {
+                    self.artworkPalette = extracted.palette
+                }
+            }
+        }
     }
 
     func resetStats() {
@@ -349,9 +368,6 @@ final class RideModeViewModel: ObservableObject {
         UserDefaults.standard.set(true, forKey: Self.rideModeKey)
         elapsedMs = 0
         rideModel.start(at: 0)
-        // Always-on: request the Live Activity up front (foreground-only)
-        // with a placeholder, so the tile exists even before any song plays
-        // and persists when the user switches to another app.
         activity.startIdle()
         if Self.useSimulatedPlayback {
             startDemoClock()
@@ -361,9 +377,6 @@ final class RideModeViewModel: ObservableObject {
         }
     }
 
-    /// Re-requests the Live Activity when it is missing (system ended it, or
-    /// the app was relaunched with Ride Mode still on). Called on every
-    /// foreground transition — a no-op while an activity is live.
     func ensureActivity() {
         guard isOn else { return }
         if !Self.useSimulatedPlayback, !playbackStarted {
@@ -375,7 +388,39 @@ final class RideModeViewModel: ObservableObject {
         activity.startIdle()
     }
 
-    /// A user resync must sample the selected player, not replay the cached clock.
+    struct RefreshPulse {
+        let isOn: Bool
+        let trackKey: String
+        let currentLine: String
+        let isPlaying: Bool
+    }
+
+    func pulseFromRefreshIntent() -> RefreshPulse {
+        guard isOn else {
+            return RefreshPulse(isOn: false, trackKey: "", currentLine: "", isPlaying: false)
+        }
+        ensureActivity()
+        if !Self.useSimulatedPlayback {
+            realPlayback.tickForRefreshIntent()
+        }
+        let key = trackTitle.isEmpty ? "" : "\(trackTitle)|\(trackArtist)"
+        return RefreshPulse(isOn: isOn, trackKey: key, currentLine: currentLine, isPlaying: isPlaybackActive)
+    }
+
+    func resyncIfRunning() async {
+        guard isOn else { return }
+        ensureActivity()
+        await waitForActivityLifecycle()
+        guard isOn, !Self.useSimulatedPlayback else { return }
+        await realPlayback.resync()
+    }
+
+    func refreshAppearanceSettings() {
+        activity.invalidatePolicy()
+        guard isOn, !Self.useSimulatedPlayback else { return }
+        realPlayback.refreshAppearanceSettings()
+    }
+
     func resync() async {
         startRide()
         await waitForActivityLifecycle()
@@ -384,10 +429,6 @@ final class RideModeViewModel: ObservableObject {
         await realPlayback.resync()
     }
 
-    /// Fills the UI from the widget's shared payload. Opening the app from a
-    /// widget used to show an empty page for the few seconds the pipeline needs
-    /// to poll the player; the payload the widget was just rendering is
-    /// already the right answer.
     func seedFromSharedPayload() {
         guard trackTitle.isEmpty else { return }
         Task { [weak self] in
@@ -404,14 +445,17 @@ final class RideModeViewModel: ObservableObject {
         previousLines = payload.previousLines
         nextLine = payload.nextLine
         upcomingLines = payload.upcomingLines
-        durationMs = payload.durationMs > 0 ? payload.durationMs : nil
-        positionMs = WidgetTimelineBuilder.positionMs(for: payload, now: Date())
-        artworkData = payload.artworkData
+        clock.update(
+            positionMs: WidgetTimelineBuilder.positionMs(for: payload, now: Date()),
+            durationMs: payload.durationMs > 0 ? payload.durationMs : nil
+        )
         artworkColorHex = payload.artworkColorHex
+        updateArtwork(data: payload.artworkData, hex: payload.artworkColorHex)
         lyricStatus = LyricStatus(raw: payload.status) ?? .idle
     }
 
     func stopRide() {
+        Task { await SharedWidgetStore.endRefreshSession() }
         activity.endNow()
         guard isOn else { return }
         isOn = false
@@ -420,6 +464,8 @@ final class RideModeViewModel: ObservableObject {
         rideModel.stop(at: elapsedMs)
         clockTask?.cancel()
         clockTask = nil
+        artworkDecodeTask?.cancel()
+        artworkDecodeTask = nil
         if !Self.useSimulatedPlayback {
             realPlayback.stop()
         }
@@ -431,11 +477,12 @@ final class RideModeViewModel: ObservableObject {
         nextLine = nil
         upcomingLines = []
         allLines = []
-        positionMs = 0
-        durationMs = nil
+        clock.reset()
         lyricStatus = .idle
         artworkData = nil
+        artworkImage = nil
         artworkColorHex = nil
+        artworkPalette = .stageDefault
     }
 
     func waitForActivityLifecycle() async {
@@ -456,12 +503,9 @@ final class RideModeViewModel: ObservableObject {
 
     private func startRealPlayback() {
         switch activeSource {
-        case .spotify:
-            realPlayback.setSourcePin(.spotify)
-        case .appleMusic:
-            realPlayback.setSourcePin(.appleMusic)
-        case .auto:
-            realPlayback.setSourcePin(.auto)
+        case .spotify: realPlayback.setSourcePin(.spotify)
+        case .appleMusic: realPlayback.setSourcePin(.appleMusic)
+        case .auto: realPlayback.setSourcePin(.auto)
         }
         realPlayback.start()
     }

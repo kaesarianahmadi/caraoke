@@ -16,6 +16,7 @@ final class AppModel {
     }
 
     func stopRideSession() async {
+        await SharedWidgetStore.endRefreshSession()
         ride.stopRide()
         await ride.waitForActivityLifecycle()
         await SharedWidgetStore.flushWrites()

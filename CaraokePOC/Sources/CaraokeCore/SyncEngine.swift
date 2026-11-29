@@ -202,6 +202,21 @@ final class SyncEngine {
             upcoming = lines.prefix(10).map(\.text).filter { !$0.trimmingCharacters(in: .whitespaces).isEmpty }
         }
 
+        // Long instrumental break handling: when a provider supplied an explicit
+        // vocal `endMs` and there is a genuine >= 4 s gap before the next line,
+        // clear the active lyric after 800 ms grace so lyrics never hang frozen
+        // across guitar solos or interludes.
+        if let index, let endMs = lines[index].endMs, index + 1 < lines.count {
+            let nextStart = lines[index + 1].timeMs
+            if nextStart - endMs >= 4_000, pos > endMs + 800 {
+                let finishedText = lines[index].text.trimmingCharacters(in: .whitespaces)
+                if !finishedText.isEmpty {
+                    previous = Array((previous + [finishedText]).suffix(6))
+                }
+                currentLine = nil
+            }
+        }
+
         // Outro handling: after the last line ends, roll it up into previous
         // and then scroll it off completely ("disappear high above the roof").
         if let index, index == lines.count - 1, !lines.isEmpty {

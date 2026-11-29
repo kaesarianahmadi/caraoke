@@ -11,13 +11,9 @@ struct VinylWidgetView: View {
 
     private var theme: WidgetTheme { WidgetTheme(rawValue: entry.settings.theme) ?? .artwork }
     private var coverStyle: WidgetCoverStyle { WidgetCoverStyle(rawValue: entry.settings.coverStyle) ?? .vinyl }
-    private var artwork: UIImage? { entry.artworkData.flatMap(UIImage.init(data:)) }
-    /// Bold Text switch synced through the payload (the widget extension cannot
-    /// see the app's `@AppStorage`). Combined with the system's Bold Text
-    /// accessibility setting: our faces already carry bold, so either one drops
-    /// ours to plain instead of stacking a second bold on top.
-    @Environment(\.legibilityWeight) private var legibilityWeight
-    private var bold: Bool { entry.settings.boldText && legibilityWeight != .bold }
+    private var vinylMotion: WidgetVinylMotion { WidgetVinylMotion(rawValue: entry.settings.vinylMotion) ?? .staticDisc }
+    private var artwork: UIImage? { ArtworkImageCache.shared.image(for: entry.artworkData) }
+    private var bold: Bool { entry.settings.boldText }
 
     var body: some View {
         GeometryReader { geometry in
@@ -178,10 +174,30 @@ struct VinylWidgetView: View {
         entry.status != .playing || entry.resyncPulse < 1
     }
 
-    /// Record with the cover as its label. Uses shared VinylRecordView.
+    /// Record with the cover as its label + turntable tonearm. Uses public
+    /// `TimerAnimatedVinylView` when the user opts into `1 Hz` / `4 Hz` motion.
+    @ViewBuilder
     private func vinyl(diameter: CGFloat) -> some View {
-        VinylRecordView(artworkImage: artwork, diameter: diameter,
-                        labelDiameter: diameter * 0.7)
+        if vinylMotion != .staticDisc && entry.isPlaying {
+            TimerAnimatedVinylView(
+                artworkData: entry.artworkData,
+                artworkImage: artwork,
+                diameter: diameter,
+                motion: vinylMotion,
+                showsTonearm: true,
+                isPlaying: entry.isPlaying
+            )
+        } else {
+            VinylRecordView(
+                artworkImage: artwork,
+                diameter: diameter,
+                labelDiameter: diameter * 0.68,
+                isSpinning: false,
+                showsTonearm: true,
+                isPlaying: entry.isPlaying,
+                animateTonearm: false
+            )
+        }
     }
 
     private var identity: String {

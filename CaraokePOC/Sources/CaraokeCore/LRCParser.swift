@@ -10,6 +10,8 @@ struct LRCLine: Equatable, Hashable {
     let text: String
     /// Optional translation of this line (only some providers supply one).
     var translation: String? = nil
+    /// Optional vocal end timestamp in milliseconds (clears long instrumental breaks).
+    var endMs: Int? = nil
 }
 
 /// Pure LRC parser. No I/O, no state.
@@ -41,7 +43,8 @@ enum LRCParser {
                 // else: metadata tag — ignore
             }
 
-            let text = rest.trimmingCharacters(in: .whitespaces)
+            let rawText = rest.trimmingCharacters(in: .whitespaces)
+            let text = stripInlineTags(rawText)
             guard !text.isEmpty else { continue }
             for time in times {
                 entries.append((time, text))
@@ -59,6 +62,161 @@ enum LRCParser {
             normalized.append(LRCLine(timeMs: nextMs, text: line.text, translation: line.translation))
         }
         return normalized
+    }
+
+    /// Parses standard or Enhanced LRC (`<mm:ss.xx>word`) into a `LyricTrack`
+    /// carrying both full lines (for full-screen lyrics) and short timed phrases
+    /// (real inline word timestamps when present, otherwise segmented phrases).
+    /// Also strips non-lyric production credit lines (matching Dynamic Lyrics's
+    /// `filtrate` cleanup) when actual lyric lines remain.
+    static func parseTrack(_ raw: String, maxWords: Int = 4) -> LyricTrack? {
+        var offsetMs = 0
+        struct ParsedRow {
+            let timeMs: Int
+            let fullText: String
+            let words: [(timeMs: Int, text: String)]
+        }
+        var rows: [ParsedRow] = []
+
+        for rawLine in raw.components(separatedBy: .newlines) {
+            let line = rawLine.trimmingCharacters(in: .whitespaces)
+            guard line.hasPrefix("[") else { continue }
+            var times: [Int] = []
+            var rest = Substring(line)
+            while rest.first == "[", let close = rest.firstIndex(of: "]") {
+                let tag = rest[rest.index(after: rest.startIndex)..<close]
+                rest = rest[rest.index(after: close)...]
+                if let ms = timestampMs(tag) {
+                    times.append(ms)
+                } else if let offset = offsetValue(tag) {
+                    offsetMs = offset
+                }
+            }
+            let rawText = rest.trimmingCharacters(in: .whitespaces)
+            let cleaned = stripInlineTags(rawText)
+            guard !cleaned.isEmpty, !times.isEmpty else { continue }
+            let inlineWords = parseInlineWords(rawText)
+            for time in times {
+                rows.append(ParsedRow(timeMs: time, fullText: cleaned, words: inlineWords))
+            }
+        }
+        guard !rows.isEmpty else { return nil }
+
+        let shifted = rows
+            .map { row in
+                ParsedRow(
+                    timeMs: max(0, row.timeMs - offsetMs),
+                    fullText: row.fullText,
+                    words: row.words.map { (max(0, $0.timeMs - offsetMs), $0.text) }
+                )
+            }
+            .sorted { $0.timeMs < $1.timeMs }
+
+        let filtered = filterCredits(shifted) { $0.fullText }
+        var fullLines: [LyricLine] = []
+        var compact: [LyricLine] = []
+        var hasWordTiming = false
+        let limit = max(1, maxWords)
+
+        for row in filtered {
+            let fullStart = fullLines.last.map { max($0.startMs + 1, row.timeMs) } ?? row.timeMs
+            fullLines.append(LyricLine(startMs: fullStart, text: row.fullText))
+
+            if row.words.count >= 2 {
+                hasWordTiming = true
+                var chunkWords: [String] = []
+                var chunkStart = row.words[0].timeMs
+                for word in row.words {
+                    if chunkWords.count == limit {
+                        let start = compact.last.map { max($0.startMs + 1, chunkStart) } ?? chunkStart
+                        compact.append(LyricLine(startMs: start, text: chunkWords.joined(separator: " ")))
+                        chunkWords.removeAll(keepingCapacity: true)
+                        chunkStart = word.timeMs
+                    }
+                    if chunkWords.isEmpty { chunkStart = word.timeMs }
+                    chunkWords.append(word.text)
+                }
+                if !chunkWords.isEmpty {
+                    let start = compact.last.map { max($0.startMs + 1, chunkStart) } ?? chunkStart
+                    compact.append(LyricLine(startMs: start, text: chunkWords.joined(separator: " ")))
+                }
+            } else {
+                let start = compact.last.map { max($0.startMs + 1, fullStart) } ?? fullStart
+                compact.append(LyricLine(startMs: start, text: row.fullText))
+            }
+        }
+        guard !fullLines.isEmpty else { return nil }
+        let phrases = hasWordTiming ? compact : LyricSegmenter.segmentTimedLines(fullLines, maxWords: limit)
+        return LyricTrack(lines: fullLines, compactPhrases: phrases, hasWordTiming: hasWordTiming)
+    }
+
+    /// Removes credit / metadata lines (e.g. `Producer:`, `Written by:`, `作词:`)
+    /// unless doing so would leave the track completely empty.
+    static func filterCredits<T>(_ items: [T], text: (T) -> String) -> [T] {
+        let kept = items.filter { !isCreditLine(text($0)) }
+        return kept.isEmpty ? items : kept
+    }
+
+    static func isCreditLine(_ raw: String) -> Bool {
+        let text = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !text.isEmpty else { return false }
+        let patterns = [
+            #"^(?i)(produced|written|composed|arranged|mixed|mastered|recorded|lyrics|music|vocals|vocal|backing vocals)\s+by\s*[:：∶]"#,
+            #"^(?i)(producer|composer|arranger|lyricist|songwriter|publisher|engineer|studio|mixing|mastering|arrangement|vocals|guitar|guitars|bass|drums|keyboard|synths|synthesizer|violin|viola|cello|strings|programming|a&r|op|sp)\s*[:：∶]"#,
+            #"^(作词|作曲|编曲|演唱|制作|歌词|翻译|词|曲|制作人|混音|母带|录音|监制)\s*[:：∶]"#,
+            #"^(?i)(https?://|www\.)\S+$"#,
+        ]
+        for pattern in patterns {
+            if text.range(of: pattern, options: .regularExpression) != nil {
+                return true
+            }
+        }
+        return false
+    }
+
+    /// Parses `<mm:ss.xx>word` runs from Enhanced LRC lines.
+    private static func parseInlineWords(_ raw: String) -> [(timeMs: Int, text: String)] {
+        guard raw.contains("<"), raw.contains(">") else { return [] }
+        var result: [(Int, String)] = []
+        var cursor = raw.startIndex
+        while cursor < raw.endIndex {
+            guard let open = raw[cursor...].firstIndex(of: "<"),
+                  let close = raw[open...].firstIndex(of: ">") else { break }
+            let tag = raw[raw.index(after: open)..<close]
+            let afterClose = raw.index(after: close)
+            let nextOpen = raw[afterClose...].firstIndex(of: "<") ?? raw.endIndex
+            if let ms = timestampMs(tag) {
+                let wordText = raw[afterClose..<nextOpen].trimmingCharacters(in: .whitespacesAndNewlines)
+                if !wordText.isEmpty {
+                    result.append((ms, wordText))
+                }
+            }
+            cursor = nextOpen
+        }
+        guard result.count >= 2,
+              zip(result, result.dropFirst()).allSatisfy({ $0.0 <= $1.0 }) else { return [] }
+        return result
+    }
+
+    /// Strips `<mm:ss.xx>` inline word tags so full-line displays remain clean.
+    private static func stripInlineTags(_ raw: String) -> String {
+        guard raw.contains("<"), raw.contains(">") else { return raw }
+        var out = ""
+        var cursor = raw.startIndex
+        while cursor < raw.endIndex {
+            if let open = raw[cursor...].firstIndex(of: "<"),
+               let close = raw[open...].firstIndex(of: ">"),
+               timestampMs(raw[raw.index(after: open)..<close]) != nil {
+                out.append(contentsOf: raw[cursor..<open])
+                cursor = raw.index(after: close)
+            } else {
+                out.append(contentsOf: raw[cursor...])
+                break
+            }
+        }
+        return out
+            .split(whereSeparator: { $0.isWhitespace })
+            .joined(separator: " ")
     }
 
     /// `mm:ss`, `mm:ss.frac` (1–3 digits), or `mm:ss:frac`. Returns nil for

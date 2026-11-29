@@ -51,6 +51,7 @@ enum WidgetResync {
         // Match the app poller's request-midpoint clock. Token refresh and
         // network time must not move the playback anchor back to request start.
         let nowMs = Int(playing.capturedAt.timeIntervalSince1970 * 1000)
+        let settings = await SharedWidgetStore.readSettings()
 
         let sameTrack = playing.title == original.title && playing.artist == original.artist && playing.album == original.album
         let durationMs = playing.durationMs ?? 0
@@ -69,27 +70,30 @@ enum WidgetResync {
             let track: LyricTrack?
             let status: LyricStatus
             do {
-                track = try await LRCLIBLyricsProvider(timeout: timeout).lyrics(for: signature)
+                track = try await FallbackLyricsProvider(lrclib: LRCLIBLyricsProvider(timeout: timeout)).lyrics(for: signature)
                 status = track == nil ? .noLyrics : (playing.isPlaying ? .playing : .paused)
             } catch {
-                // Spotify confirmed the new track even if lyrics are unavailable.
+                // Transient fetch failure: avoid wiping same-track state; for a
+                // confirmed new track show loading so the next 60 s wake retries.
+                if sameTrack { return .unavailable }
                 track = nil
                 status = .loading
             }
             let cover = await artwork
+            let displayLines = track?.compactDisplayLines ?? []
             payload = SharedWidgetPayload(
                 title: playing.title, artist: playing.artist, album: playing.album, currentLine: "",
                 isPlaying: playing.isPlaying, progress: 0, status: status.rawValue,
-                lines: track?.lines.map {
+                lines: displayLines.map {
                     SharedLyricLine(timeMs: $0.startMs, text: $0.text, translation: $0.translation)
-                } ?? [], artworkData: cover?.data ?? (sameTrack ? original.artworkData : nil),
+                }, artworkData: cover?.data ?? (sameTrack ? original.artworkData : nil),
                 artworkColorHex: cover == nil && sameTrack ? original.artworkColorHex : cover?.hex,
                 source: "spotify"
             )
         }
         let elapsedMs = playing.isPlaying ? max(0, Int(Date().timeIntervalSince(playing.capturedAt) * 1000)) : 0
         let position = SyncEngine.position(
-            atMs: playing.positionMs + elapsedMs,
+            atMs: max(0, playing.positionMs + elapsedMs + settings.lyricOffsetMs),
             lines: payload.lines.map { LRCLine(timeMs: $0.timeMs, text: $0.text, translation: $0.translation) },
             durationMs: playing.durationMs, isPlaying: playing.isPlaying
         )
@@ -103,9 +107,10 @@ enum WidgetResync {
         if !payload.lines.isEmpty {
             payload.status = (playing.isPlaying ? LyricStatus.playing : .paused).rawValue
         }
-        payload.trackStartEpochMs = nowMs - playing.positionMs
+        payload.trackStartEpochMs = nowMs - playing.positionMs - settings.lyricOffsetMs
         payload.durationMs = durationMs
         payload.resyncingUntilMs = 0
+        payload.observedAtEpochMs = nowMs
         return await SharedWidgetStore.replace(original, with: payload)
     }
 

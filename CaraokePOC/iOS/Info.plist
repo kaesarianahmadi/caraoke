@@ -64,5 +64,10 @@
 		<string>20437004-127D-47AE-A12F-3E257C623913</string>
 		<key>SENTRY_DSN</key>
 		<string>https://3ded58404a9af249932ed25b31b34e9e@o4512129781858304.ingest.us.sentry.io/4512129791819776</string>
+	<key>UIAppFonts</key>
+	<array>
+		<string>CaraokeTimerMask5.ttf</string>
+		<string>CaraokeTimerMask2.ttf</string>
+	</array>
 	</dict>
 </plist>

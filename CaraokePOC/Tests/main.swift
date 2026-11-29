@@ -1,3 +1,4 @@
+import Compression
 import Foundation
 import Dispatch
 
@@ -85,7 +86,13 @@ final class MockURLProtocol: URLProtocol {
                         headerFields: headers)!
     }
 
-    static func trackJSON(id: Int, synced: String?, plain: String? = "la la la", instrumental: Bool = false, duration: Double = 210) -> Data {
+    static func trackJSON(id: Int,
+                          synced: String?,
+                          plain: String? = "la la la",
+                          instrumental: Bool = false,
+                          duration: Double = 210,
+                          hasWordSync: Bool = false,
+                          lyricsfile: String? = nil) -> Data {
         func jsonEscape(_ s: String) -> String {
             s.replacingOccurrences(of: "\\", with: "\\\\")
                 .replacingOccurrences(of: "\"", with: "\\\"")
@@ -93,8 +100,39 @@ final class MockURLProtocol: URLProtocol {
         }
         let syncedValue = synced.map { "\"" + jsonEscape($0) + "\"" } ?? "null"
         let plainValue = plain.map { "\"" + jsonEscape($0) + "\"" } ?? "null"
-        let json = "{\"id\":\(id),\"trackName\":\"Demo Song\",\"artistName\":\"Demo Artist\",\"albumName\":\"Demo Album\",\"duration\":\(duration),\"instrumental\":\(instrumental),\"plainLyrics\":\(plainValue),\"syncedLyrics\":\(syncedValue)}"
+        let wordSyncField = hasWordSync ? ",\"hasWordSync\":true" : ""
+        let yamlField = lyricsfile.map { ",\"lyricsfile\":\"" + jsonEscape($0) + "\"" } ?? ""
+        let json = "{\"id\":\(id),\"trackName\":\"Demo Song\",\"artistName\":\"Demo Artist\",\"albumName\":\"Demo Album\",\"duration\":\(duration),\"instrumental\":\(instrumental),\"plainLyrics\":\(plainValue),\"syncedLyrics\":\(syncedValue)\(wordSyncField)\(yamlField)}"
         return Data(json.utf8)
+    }
+
+    /// Encodes UTF-8 KRC text into a real Base64 `krc1` binary (header + XOR + zlib).
+    static func encodeKRCBase64(_ text: String) -> String {
+        let plain = Array(text.utf8)
+        let dstCap = max(256, plain.count + 128)
+        var rawDeflate = [UInt8](repeating: 0, count: dstCap)
+        let deflatedCount = plain.withUnsafeBytes { srcBuf in
+            rawDeflate.withUnsafeMutableBytes { dstBuf in
+                compression_encode_buffer(
+                    dstBuf.bindMemory(to: UInt8.self).baseAddress!, dstCap,
+                    srcBuf.bindMemory(to: UInt8.self).baseAddress!, plain.count,
+                    nil, COMPRESSION_ZLIB
+                )
+            }
+        }
+        // Wrap raw deflate in standard 2-byte zlib header (0x78 0x9C) + 4-byte placeholder adler
+        var zlib = [UInt8]([0x78, 0x9C])
+        zlib.append(contentsOf: rawDeflate.prefix(deflatedCount))
+        zlib.append(contentsOf: [0, 0, 0, 0])
+        let xorKey: [UInt8] = [
+            0x40, 0x47, 0x61, 0x77, 0x5E, 0x32, 0x74, 0x47,
+            0x51, 0x36, 0x31, 0x2D, 0xCE, 0xD2, 0x6E, 0x69
+        ]
+        var out: [UInt8] = [0x6B, 0x72, 0x63, 0x31] // "krc1"
+        for i in 0..<zlib.count {
+            out.append(zlib[i] ^ xorKey[i % xorKey.count])
+        }
+        return Data(out).base64EncodedString()
     }
 }
 
@@ -445,13 +483,20 @@ final class TestRunner {
                                      album: "Demo Album", durationMs: 210_000)
             let syncedJSON = MockURLProtocol.trackJSON(id: 1, synced: "[00:01.00]hello\n[00:05.00]world")
 
-            // /api/get 200 → parsed synced lines; request shape sanity
+            // /api/get 200 (line-only) → probes /api/search once for word-sync upgrade, falls back cleanly
             var seenUA: String?
-            var seenPath: String?
+            var seenPaths: [String] = []
+            var getQuery: [String: String]?
             MockURLProtocol.handler = { request in
                 seenUA = request.value(forHTTPHeaderField: "User-Agent")
-                seenPath = request.url?.path
-                return (MockURLProtocol.httpResponse(200), syncedJSON)
+                let path = request.url?.path ?? ""
+                seenPaths.append(path)
+                if path == "/api/get" {
+                    getQuery = request.url.flatMap { URLComponents(url: $0, resolvingAgainstBaseURL: false)?.queryItems }
+                        .map { items in Dictionary(items.map { ($0.name, $0.value ?? "") }, uniquingKeysWith: { a, _ in a }) }
+                    return (MockURLProtocol.httpResponse(200), syncedJSON)
+                }
+                return (MockURLProtocol.httpResponse(200), Data("[]".utf8))
             }
             let providerA = makeProvider(cacheDir: FileManager.default.temporaryDirectory
                 .appendingPathComponent("lrclib-a-\(UUID().uuidString)"))
@@ -460,15 +505,69 @@ final class TestRunner {
             check("lrclibGetLines", r1.value?.lines.map(\.text) == ["hello", "world"])
             check("lrclibGetStart", r1.value?.lines.first?.startMs == 1000)
             check("lrclibGetUA", seenUA?.contains("Caraoke") == true)
-            check("lrclibGetPath", seenPath == "/api/get")
-            check("lrclibGetQuery", MockURLProtocol.lastQuery?["track_name"] == "Demo Song"
-                && MockURLProtocol.lastQuery?["artist_name"] == "Demo Artist"
-                && MockURLProtocol.lastQuery?["duration"] == "210"
-                && MockURLProtocol.lastQuery?["album_name"] == "Demo Album")
+            check("lrclibGetPath", seenPaths == ["/api/get", "/api/search"])
+            check("lrclibGetQuery", getQuery?["track_name"] == "Demo Song"
+                && getQuery?["artist_name"] == "Demo Artist"
+                && getQuery?["duration"] == "210"
+                && getQuery?["album_name"] == "Demo Album")
 
             // fresh cache hit → zero additional network
+            let countBeforeCacheHit = MockURLProtocol.requestCount
             _ = awaitLyrics { try await providerA.lyrics(for: sig) }
-            check("lrclibFreshCacheSkipsNetwork", MockURLProtocol.requestCount == 1)
+            check("lrclibFreshCacheSkipsNetwork", MockURLProtocol.requestCount == countBeforeCacheHit)
+
+            // /api/get with hasWordSync YAML → single request (no /api/search probe)
+            MockURLProtocol.reset()
+            let sampleYAML = """
+            version: "1.0"
+            metadata:
+              instrumental: false
+            lines:
+              - start_ms: 1000
+                end_ms: 2500
+                text: "Hello brave new world today"
+                words:
+                  - text: "Hello "
+                    start_ms: 1000
+                    end_ms: 1300
+                  - text: "brave "
+                    start_ms: 1300
+                    end_ms: 1600
+                  - text: "new "
+                    start_ms: 1600
+                    end_ms: 1900
+                  - text: "world "
+                    start_ms: 1900
+                    end_ms: 2200
+                  - text: "today"
+                    start_ms: 2200
+                    end_ms: 2500
+            """
+            let wordSyncedJSON = MockURLProtocol.trackJSON(
+                id: 10, synced: "[00:01.00]Hello brave new world today",
+                hasWordSync: true, lyricsfile: sampleYAML
+            )
+            MockURLProtocol.handler = { _ in (MockURLProtocol.httpResponse(200), wordSyncedJSON) }
+            let providerWord = makeProvider(cacheDir: FileManager.default.temporaryDirectory
+                .appendingPathComponent("lrclib-word-\(UUID().uuidString)"))
+            let rWord = awaitLyrics { try await providerWord.lyrics(for: sig) }
+            check("lrclibWordSyncSingleRequest", rWord.value?.hasWordTiming == true && MockURLProtocol.requestCount == 1)
+            check("lrclibWordSyncEndMs", rWord.value?.lines.first?.endMs == 2500)
+
+            // /api/get line-only + /api/search hasWordSync YAML → upgrades to word timing!
+            MockURLProtocol.reset()
+            let wordSyncedArray = Data("[" .utf8) + wordSyncedJSON + Data("]".utf8)
+            MockURLProtocol.handler = { request in
+                if request.url?.path == "/api/get" {
+                    return (MockURLProtocol.httpResponse(200), syncedJSON)
+                }
+                return (MockURLProtocol.httpResponse(200), wordSyncedArray)
+            }
+            let providerUpgrade = makeProvider(cacheDir: FileManager.default.temporaryDirectory
+                .appendingPathComponent("lrclib-upgrade-\(UUID().uuidString)"))
+            let rUpgrade = awaitLyrics { try await providerUpgrade.lyrics(for: sig) }
+            check("lrclibSearchUpgradesWordSync", rUpgrade.value?.hasWordTiming == true
+                && rUpgrade.value?.compactDisplayLines.map(\.text) == ["Hello brave new world", "today"])
 
             // /api/get 404 → /api/search fallback → best synced within ±3 s
             MockURLProtocol.reset()
@@ -564,11 +663,14 @@ final class TestRunner {
             // stale cache + healthy network → refetch replaces
             MockURLProtocol.reset()
             clock = fixedNow.addingTimeInterval(10_000)
-            MockURLProtocol.handler = { _ in
-                (MockURLProtocol.httpResponse(200), MockURLProtocol.trackJSON(id: 6, synced: "[00:03.00]fresh"))
+            MockURLProtocol.handler = { request in
+                if request.url?.path == "/api/get" {
+                    return (MockURLProtocol.httpResponse(200), MockURLProtocol.trackJSON(id: 6, synced: "[00:03.00]fresh"))
+                }
+                return (MockURLProtocol.httpResponse(200), Data("[]".utf8))
             }
             let r10 = awaitLyrics { try await providerF.lyrics(for: sig) }
-            check("lrclibStaleRefetches", r10.value?.lines.map(\.text) == ["fresh"] && MockURLProtocol.requestCount == 1)
+            check("lrclibStaleRefetches", r10.value?.lines.map(\.text) == ["fresh"] && MockURLProtocol.requestCount == 2)
 
             // network down + no cache → throws
             MockURLProtocol.reset()
@@ -773,33 +875,6 @@ final class TestRunner {
             check("arbiterPinnedSpotify", NowPlayingArbiter.arbitrate(apple: applePlaying, spotify: spotifyPlaying, pin: .spotify)?.title == "Sp")
             check("arbiterPinnedMissing", NowPlayingArbiter.arbitrate(apple: nil, spotify: spotifyPlaying, pin: .appleMusic) == nil)
             check("arbiterNoPlayerClearsTrack", NowPlayingArbiter.arbitrate(apple: nil, spotify: nil, pin: .auto) == nil)
-        }
-
-        // MARK: relay payload
-        do {
-            let lines = [LRCLine(timeMs: 0, text: "a"),
-                         LRCLine(timeMs: 4000, text: "b")]
-            let payload = LyricsRelayPayload(
-                activityPushToken: "abcd",
-                trackTitle: "T",
-                trackArtist: "A",
-                startEpochMs: 1_700_000_000_000,
-                lines: LyricsRelayPayload.lines(from: lines),
-                endAtEpochMs: 1_700_000_000_000 + 300_000
-            )
-            checkEqual("relayLinesMapped", payload.lines.count, 2)
-            checkEqual("relayLineTimes", payload.lines.map(\.t), [0, 4000])
-            checkEqual("relayLineText", payload.lines.last?.text, "b")
-            let json = try LyricsRelayPayloadEncoder.encode(payload)
-            let obj = try JSONSerialization.jsonObject(with: json) as? [String: Any]
-            check("relayJSONHasToken", obj?["activityPushToken"] as? String == "abcd")
-            check("relayJSONHasStartEpochMs", obj?["startEpochMs"] as? Int == 1_700_000_000_000)
-            check("relayJSONLinesCount", (obj?["lines"] as? [[String: Any]])?.count == 2)
-            // Sorted-keys encoding must be stable/deterministic.
-            let json2 = try LyricsRelayPayloadEncoder.encode(payload)
-            check("relayJSONDeterministic", json == json2)
-        } catch {
-            check("relayEncoding", false)
         }
 
         // MARK: widget timeline (shared payload → WidgetKit entries)
@@ -1416,6 +1491,254 @@ final class TestRunner {
             checkEqual("invalidWordTimingKeepsWholeLine", LyricsFileParser.parse(broken)?.lines.first?.text, "one two three four five six")
             let duplicate = yaml.replacingOccurrences(of: "version: '1.0'", with: "version: '1.0'\nversion: '2.0'")
             check("duplicateYAMLKeyRejected", LyricsFileParser.parse(duplicate) == nil)
+        }
+
+        // MARK: Enhanced LRC word timing + credit filtering + compactDisplayLines
+        do {
+            let enhanced = """
+            [ti:Demo]
+            [00:01.00]Producer: Alex Smith
+            [00:02.00]作词：张三
+            [00:05.00]<00:05.00>One <00:05.50>two <00:06.00>three <00:06.50>four <00:07.00>five <00:07.50>six
+            [00:10.00]Just a regular full lyric line with many words here
+            [00:14.00]https://example.com/credits
+            """
+            let track = LRCParser.parseTrack(enhanced, maxWords: 4)
+            check("enhancedLRCTrackParsed", track != nil)
+            checkEqual("enhancedLRCCreditsStripped", track?.lines.map(\.text), [
+                "One two three four five six",
+                "Just a regular full lyric line with many words here",
+            ])
+            check("enhancedLRCHasWordTiming", track?.hasWordTiming == true)
+            checkEqual("enhancedLRCCompactPhrases", track?.compactDisplayLines.map(\.text), [
+                "One two three four",
+                "five six",
+                "Just a regular full lyric line with many words here",
+            ])
+            checkEqual("enhancedLRCCompactTimestamps", track?.compactDisplayLines.map(\.startMs), [
+                5000, 7000, 10000,
+            ])
+            // Standard line-timed track segments into <=4-word compactDisplayLines
+            let standard = """
+            [00:01.00]Written by: Someone
+            [00:04.00]We were driving down the midnight highway together
+            [00:10.00]Short line
+            """
+            let stdTrack = LRCParser.parseTrack(standard, maxWords: 4)
+            check("standardLRCHasNoWordTiming", stdTrack?.hasWordTiming == false)
+            checkEqual("standardLRCFullPreserved", stdTrack?.lines.map(\.text), [
+                "We were driving down the midnight highway together",
+                "Short line",
+            ])
+            check("standardLRCCompactSegmented", (stdTrack?.compactDisplayLines.count ?? 0) >= 3)
+            // Credit filter never empties a track if all lines match credit patterns
+            let allCredits = ["Producer: A", "Written by: B"]
+            checkEqual("creditFilterNeverEmpties", LRCParser.filterCredits(allCredits, text: { $0 }), allCredits)
+            check("creditLineDetectsEnglish", LRCParser.isCreditLine("Mixed by: Engineer"))
+            check("creditLineDetectsCJK", LRCParser.isCreditLine("编曲：李四"))
+            check("creditLineDetectsURL", LRCParser.isCreditLine("https://lrclib.net"))
+            check("creditLineKeepsLyrics", !LRCParser.isCreditLine("I am the producer of my own dreams"))
+        }
+
+        // MARK: LiveRefreshSession & WidgetStateFiles refresh.json round-trip
+        do {
+            let active = LiveRefreshState(sessionToken: 42)
+            check("refreshStateActive", active.isActive)
+            check("refreshStateInactive", !LiveRefreshState.inactive.isActive)
+
+            let now = Date(timeIntervalSince1970: 1_000)
+            let playingPayload = SharedWidgetPayload(
+                title: "Song", artist: "Artist", currentLine: "Line 1",
+                isPlaying: true, progress: 0.2, status: LyricStatus.playing.rawValue,
+                trackStartEpochMs: 990_000, durationMs: 180_000,
+                lines: [
+                    SharedLyricLine(timeMs: 8_000, text: "Line 1"),
+                    SharedLyricLine(timeMs: 13_500, text: "Line 2"),
+                ]
+            )
+            // At now (1_000_000 ms), posMs = 10_000 ms -> next line at 13_500 ms -> 3.5 s delay
+            let delay = LiveRefreshSchedule.nextWakeDelay(payload: playingPayload, now: now)
+            check("refreshNextWakeDelayExact", abs(delay - 3.5) < 0.01)
+            checkEqual("refreshIdleWakeDelay", LiveRefreshSchedule.nextWakeDelay(payload: nil, now: now), LiveRefreshSchedule.idlePollSeconds)
+
+            let trackFlip = LiveRefreshSchedule.widgetReloadDecision(
+                previousTrackKey: "A|B", previousLine: "L1", previousPlaying: true,
+                currentTrackKey: "C|D", currentLine: "L1", currentPlaying: true,
+                elapsedSinceLastReload: 0.5
+            )
+            check("refreshTrackFlipReloadsAll", trackFlip.reload && trackFlip.allSurfaces)
+
+            let lineTooSoon = LiveRefreshSchedule.widgetReloadDecision(
+                previousTrackKey: "A|B", previousLine: "L1", previousPlaying: true,
+                currentTrackKey: "A|B", currentLine: "L2", currentPlaying: true,
+                elapsedSinceLastReload: 1.5
+            )
+            check("refreshLineThrottledUnderSpacing", !lineTooSoon.reload)
+
+            let lineReady = LiveRefreshSchedule.widgetReloadDecision(
+                previousTrackKey: "A|B", previousLine: "L1", previousPlaying: true,
+                currentTrackKey: "A|B", currentLine: "L2", currentPlaying: true,
+                elapsedSinceLastReload: 4.0
+            )
+            check("refreshLineReloadsCarPlayOnly", lineReady.reload && !lineReady.allSurfaces)
+
+            let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+            defer { try? FileManager.default.removeItem(at: dir) }
+            let files = WidgetStateFiles(directory: dir)
+            do {
+                checkEqual("refreshFileDefaultsInactive", try files.readRefreshState(), .inactive)
+                try files.writeRefreshState(active)
+                checkEqual("refreshFileRoundTrip", try files.readRefreshState(), active)
+                try files.writeRefreshState(.inactive)
+                checkEqual("refreshFileCleared", try files.readRefreshState(), .inactive)
+            } catch {
+                check("refreshFileRoundTrip: \(error)", false)
+            }
+        }
+
+        // MARK: TrackMatcher multi-artist / diacritic / punctuation matching
+        do {
+            checkEqual("matcherPrimaryArtistComma", TrackMatcher.primaryArtist("ROSÉ, Bruno Mars"), "ROSÉ")
+            checkEqual("matcherNormalizeArtistDiacritic", TrackMatcher.normalizeArtist("ROSÉ, Bruno Mars"), "rose")
+            checkEqual("matcherPrimaryArtistMultiID", TrackMatcher.primaryArtist("Feby Putri, Fiersa Besari"), "Feby Putri")
+            checkEqual("matcherNormalizeArtistMultiID", TrackMatcher.normalizeArtist("Feby Putri, Fiersa Besari"), "feby putri")
+            check("matcherArtistsMatchDiacritic", TrackMatcher.artistsMatch("ROSÉ, Bruno Mars", "ROSE"))
+            check("matcherArtistsMatchAmpersand", TrackMatcher.artistsMatch("Feby Putri, Fiersa Besari", "Feby Putri & Fiersa Besari"))
+            check("matcherTitlesMatchHyphen", TrackMatcher.titlesMatch("Hati-Hati di Jalan", "Hati Hati di Jalan"))
+            check("matcherTitlesMatchCurlyQuote", TrackMatcher.titlesMatch("Don’t Look Back", "Don't Look Back"))
+        }
+
+        // MARK: KRCParser + KugouLyricsProvider + 3-way FallbackLyricsProvider race
+        do {
+            let krcSample = """
+            [0,2000]<0,500,0>Song <500,500,0>- <1000,1000,0>Artist
+            [2000,2000]<0,1000,0>Lyrics <1000,1000,0>by：Test Author
+            [5000,3200]<0,600,0>Hello <600,600,0>world <1200,500,0>from <1700,500,0>Kugou <2200,500,0>word <2700,500,0>sync
+            [12000,2000]<0,1000,0>Second <1000,1000,0>line
+            """
+            let krcB64 = MockURLProtocol.encodeKRCBase64(krcSample)
+            let parsed = KRCParser.parse(base64Content: krcB64, title: "Song", artist: "Artist")
+            check("krcHasWordTiming", parsed?.hasWordTiming == true)
+            checkEqual("krcStripsIntroAndCredits", parsed?.lines.map(\.text), ["Hello world from Kugou word sync", "Second line"])
+            checkEqual("krcLineEndMs", parsed?.lines.first?.endMs, 8200)
+            checkEqual("krcCompactPhrases", parsed?.compactDisplayLines.map(\.text), ["Hello world from Kugou", "word sync", "Second line"])
+            checkEqual("krcCompactStarts", parsed?.compactDisplayLines.map(\.startMs), [5000, 7200, 12000])
+            checkEqual("krcCompactEndMs", parsed?.compactDisplayLines.first?.endMs, 7200)
+
+            // KugouLyricsProvider mock search (duration=0 exact match) + download + cache hit
+            MockURLProtocol.reset()
+            let searchBody = Data("{\"candidates\":[{\"id\":\"99\",\"accesskey\":\"ABC\",\"song\":\"Song\",\"singer\":\"Artist\",\"duration\":0,\"score\":60}]}".utf8)
+            let downloadBody = Data("{\"content\":\"\(krcB64)\"}".utf8)
+            MockURLProtocol.handler = { request in
+                let path = request.url?.path ?? ""
+                if path.contains("/search") {
+                    return (MockURLProtocol.httpResponse(200), searchBody)
+                }
+                return (MockURLProtocol.httpResponse(200), downloadBody)
+            }
+            let kugouCache = LyricsDiskCache(directory: FileManager.default.temporaryDirectory
+                .appendingPathComponent("kugou-\(UUID().uuidString)"))
+            let kugou = KugouLyricsProvider(session: MockURLProtocol.makeSession(), cache: kugouCache)
+            let kSig = TrackSignature(title: "Song", artist: "Artist", album: nil, durationMs: 200_000)
+            let kr1 = awaitLyrics { try await kugou.lyrics(for: kSig) }
+            check("kugouFetchWordTimed", kr1.value?.hasWordTiming == true && kr1.value?.lines.count == 2)
+            check("kugouFetchTwoRequests", MockURLProtocol.requestCount == 2)
+            let kr2 = awaitLyrics { try await kugou.lyrics(for: kSig) }
+            check("kugouCacheHitSkipsNetwork", kr2.value?.hasWordTiming == true && MockURLProtocol.requestCount == 2)
+
+            // 3-way FallbackLyricsProvider: Kugou KRC word-timed beats LRCLIB 404 & YTM 404
+            MockURLProtocol.reset()
+            MockURLProtocol.handler = { request in
+                let host = request.url?.host ?? ""
+                let path = request.url?.path ?? ""
+                if host.contains("kugou") {
+                    return (MockURLProtocol.httpResponse(200), path.contains("/search") ? searchBody : downloadBody)
+                }
+                return (MockURLProtocol.httpResponse(404), Data("null".utf8))
+            }
+            let raceSession = MockURLProtocol.makeSession()
+            let raceLRCLIB = LRCLIBLyricsProvider(session: raceSession, cache: LyricsDiskCache(directory: FileManager.default.temporaryDirectory.appendingPathComponent("race-lrc-\(UUID().uuidString)")))
+            let raceKugou = KugouLyricsProvider(session: raceSession, cache: LyricsDiskCache(directory: FileManager.default.temporaryDirectory.appendingPathComponent("race-kugou-\(UUID().uuidString)")))
+            let raceYTM = YouTubeMusicLyricsProvider(session: raceSession, cache: LyricsDiskCache(directory: FileManager.default.temporaryDirectory.appendingPathComponent("race-ytm-\(UUID().uuidString)")))
+            let fallback = FallbackLyricsProvider(lrclib: raceLRCLIB, kugou: raceKugou, ytm: raceYTM)
+            let raceResult = awaitLyrics { try await fallback.lyrics(for: kSig) }
+            check("fallbackRacePicksKugouWordTimed", raceResult.value?.hasWordTiming == true && raceResult.value?.lines.first?.text == "Hello world from Kugou word sync")
+        }
+
+        // MARK: LyricLine.endMs bounding + SyncEngine instrumental gap clearing
+        do {
+            // LyricSegmenter respects line.endMs instead of stretching over a 12s instrumental break
+            let longGapLines = [
+                LyricLine(startMs: 1_000, text: "One two three four five six", endMs: 3_000),
+                LyricLine(startMs: 15_000, text: "After break", endMs: 18_000),
+            ]
+            let segmented = LyricSegmenter.segmentTimedLines(longGapLines, maxWords: 4)
+            checkEqual("segmenterRespectsEndMsCount", segmented.count, 3)
+            check("segmenterBoundsSecondChunkToEndMs", segmented[1].startMs < 3_000 && (segmented[1].endMs ?? 99_999) <= 3_000)
+
+            // SyncEngine clears currentLine during >= 4s instrumental break (pos > endMs + 800)
+            let breakLines = [
+                LRCLine(timeMs: 1_000, text: "Short sung phrase", endMs: 3_000),
+                LRCLine(timeMs: 12_000, text: "Next verse", endMs: 15_000),
+            ]
+            let duringVocal = SyncEngine.position(atMs: 2_500, lines: breakLines, durationMs: 30_000, isPlaying: true)
+            checkEqual("syncKeepsVocalBeforeEndMs", duringVocal.currentLine, "Short sung phrase")
+            let duringBreak = SyncEngine.position(atMs: 5_000, lines: breakLines, durationMs: 30_000, isPlaying: true)
+            check("syncClearsDuringInstrumentalBreak", duringBreak.currentLine == nil)
+            checkEqual("syncRollsFinishedLineToPrevious", duringBreak.previousLines.last, "Short sung phrase")
+            checkEqual("syncShowsNextDuringBreak", duringBreak.nextLine, "Next verse")
+            // Normal < 4s gap keeps currentLine active
+            let tightLines = [
+                LRCLine(timeMs: 1_000, text: "Tight line", endMs: 2_500),
+                LRCLine(timeMs: 4_000, text: "Immediate next", endMs: 6_000),
+            ]
+            let tightSync = SyncEngine.position(atMs: 3_500, lines: tightLines, durationMs: 30_000, isPlaying: true)
+            checkEqual("syncKeepsCurrentOnShortGap", tightSync.currentLine, "Tight line")
+        }
+
+        // MARK: WidgetReloadPolicy telemetry + SharedWidgetSettings.vinylMotion
+        do {
+            var telemetry = WidgetRenderTelemetry.empty
+            // Never triggers before any widget has ever rendered
+            for i in 1...5 {
+                WidgetReloadPolicy.noteReloadRequested(&telemetry, nowMs: i * 1_000)
+            }
+            checkEqual("reloadPolicyIdleBeforeFirstRender", WidgetReloadPolicy.density(for: telemetry, nowMs: 6_000), .focused)
+
+            // First render arms detection
+            WidgetReloadPolicy.noteTimelineRendered(&telemetry, nowMs: 10_000)
+            checkEqual("reloadPolicyRenderCountOne", telemetry.renderCount, 1)
+            WidgetReloadPolicy.noteReloadRequested(&telemetry, nowMs: 12_000)
+            WidgetReloadPolicy.noteReloadRequested(&telemetry, nowMs: 14_000)
+            checkEqual("reloadPolicyStillFocusedAtTwoDrops", WidgetReloadPolicy.density(for: telemetry, nowMs: 15_000), .focused)
+            WidgetReloadPolicy.noteReloadRequested(&telemetry, nowMs: 16_000)
+            checkEqual("reloadPolicySwitchesToVerseAtThreeDrops", WidgetReloadPolicy.density(for: telemetry, nowMs: 17_000), .verse)
+            checkEqual("reloadPolicyCooldownExpiresAfter120s", WidgetReloadPolicy.density(for: telemetry, nowMs: 16_000 + WidgetReloadPolicy.verseCooldownMs + 1), .focused)
+
+            // A real render immediately restores .focused
+            WidgetReloadPolicy.noteTimelineRendered(&telemetry, nowMs: 20_000)
+            checkEqual("reloadPolicyRestoresFocusedOnRender", WidgetReloadPolicy.density(for: telemetry, nowMs: 21_000), .focused)
+
+            // WidgetStateFiles telemetry.json persistence
+            let dir = FileManager.default.temporaryDirectory.appendingPathComponent("telemetry-\(UUID().uuidString)")
+            defer { try? FileManager.default.removeItem(at: dir) }
+            let files = WidgetStateFiles(directory: dir)
+            do {
+                checkEqual("telemetryFileDefaultEmpty", try files.readTelemetry(), .empty)
+                try files.updateTelemetry { WidgetReloadPolicy.noteTimelineRendered(&$0, nowMs: 50_000) }
+                checkEqual("telemetryFileRoundTrip", try files.readTelemetry().renderCount, 1)
+            } catch {
+                check("telemetryFileRoundTrip: \(error)", false)
+            }
+
+            // SharedWidgetSettings preserves legacy JSON missing vinylMotion & round-trips new modes
+            let legacyJSON = Data("{\"theme\":\"pitchBlack\",\"coverStyle\":\"vinyl\",\"boldText\":false,\"debugStamp\":false,\"lyricOffsetMs\":250}".utf8)
+            let decodedLegacy = try? JSONDecoder().decode(SharedWidgetSettings.self, from: legacyJSON)
+            check("settingsLegacyDecodesVinylMotionDefault", decodedLegacy?.theme == "pitchBlack" && decodedLegacy?.lyricOffsetMs == 250 && decodedLegacy?.vinylMotion == "static")
+            let motionSettings = SharedWidgetSettings(theme: "artwork", coverStyle: "vinyl", vinylMotion: "step1Hz")
+            let encodedMotion = try? JSONEncoder().encode(motionSettings)
+            let decodedMotion = encodedMotion.flatMap { try? JSONDecoder().decode(SharedWidgetSettings.self, from: $0) }
+            checkEqual("settingsVinylMotionRoundTrip", decodedMotion?.vinylMotion, "step1Hz")
         }
 
         // MARK: summary

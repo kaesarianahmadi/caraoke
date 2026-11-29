@@ -4,34 +4,30 @@
 *.o
 *.testrunner
 modulecache/
-design/refs/
 
-# Secrets — NEVER commit
+# Secrets & signing — NEVER commit
 CaraokePOC/iOS/Resources/Secrets.plist
+CaraokePOC/profiles/
 Apple Developer Info/
 *.p8
 *.p12
 *.pem
 *.cer
 *.mobileprovision
-CaraokePOC/profiles/
 *.env
 .env
 .env.*
-.agents/telegram-bridge/config.json
-.agents/telegram-bridge/bridge.log
-.agents/telegram-bridge/bridge.err
-session-transcript-*.md
-.claude/
-.v2c/
-out/
 
-# macOS
+# macOS & tooling
 .DS_Store
 *.swp
 .tmpgh/
 .dsh-vision-router/
+.claude/
+.v2c/
+out/
 App Screenshots/
+session-transcript-*.md
 
 # Xcode
 xcuserdata/
@@ -39,18 +35,19 @@ xcuserdata/
 DerivedData/
 *.xcodeproj/
 
-# CarPlay tablet testing binaries
-tools/*.tar.gz
-tools/carplay-tablet/*.apk
-tools/jdk-21/
-tools/playport/
-
-# REA working files: third-party APKs and decompiled sources stay local.
-# rea/*.md is deliberately NOT ignored — those reports are worth committing.
-# The analysis toolchain itself lives in ~/Tools, outside this repo entirely.
-rea/targets/
-rea/jadx-out/
-rea/dynamic-lyrics/raw/
-rea/dynamic-lyrics/out/
-rea/metadata/
-rea/dynamic-lyrics/raw/mac_pkg/
+# Local-only research, competitor teardowns, device captures, agent configs & tools
+# (kept on local disk for development; never published to public git remote)
+rea/
+research/
+marketing/
+tools/
+design/build37/
+design/feedback-build-37/
+design/refs/
+.agents/
+.zcode/
+build-*.md
+build64*.md
+build65-*.md
+build90-*.md
+caraoke-command-center.html

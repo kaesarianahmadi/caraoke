@@ -1,7 +1,8 @@
 import SwiftUI
 import UIKit
 
-/// Frictionless Spotify setup: 1-tap bundled OAuth + progressive disclosure for custom Client ID + canonical redirect URI copy.
+/// Frictionless Spotify setup: 1-tap bundled OAuth + progressive disclosure for
+/// custom Client ID + canonical redirect URI copy with Sonner toast feedback.
 struct SpotifySetupView: View {
     @ObservedObject var spotifyAuth: SpotifyAuth
     var onConnected: (() -> Void)?
@@ -9,8 +10,8 @@ struct SpotifySetupView: View {
     @State private var clientIDText = SpotifyClientIDStore.stored ?? ""
     @State private var showCustomID = !(SpotifyClientIDStore.stored ?? "").isEmpty
     @State private var isConnecting = false
-    @State private var copiedURI = false
     @State private var errorMessage: String?
+    @State private var toast: SonnerToastItem? = nil
     @Environment(\.dismiss) private var dismiss
     @Environment(\.colorScheme) private var scheme
 
@@ -29,8 +30,9 @@ struct SpotifySetupView: View {
 
     var body: some View {
         NavigationStack {
-            ZStack {
+            ZStack(alignment: .bottom) {
                 AppTheme.bg(scheme).ignoresSafeArea()
+
                 ScrollView(showsIndicators: false) {
                     VStack(alignment: .leading, spacing: 20) {
                         HStack(spacing: 12) {
@@ -56,7 +58,6 @@ struct SpotifySetupView: View {
                                 .background(RoundedRectangle(cornerRadius: 12, style: .continuous).fill(AppTheme.warn.opacity(0.12)))
                         }
 
-                        // Primary 1-tap OAuth CTA (uses bundled Client ID if custom is empty)
                         HStack(spacing: 12) {
                             Button {
                                 startConnect(savingCustomID: false)
@@ -69,31 +70,33 @@ struct SpotifySetupView: View {
                                         .font(.system(size: 15, weight: .bold))
                                 }
                                 .frame(maxWidth: .infinity)
-                                .frame(minHeight: 48)
+                                .frame(minHeight: 50)
                                 .background(Color(hex: 0x1DB954))
                                 .foregroundColor(.black)
                                 .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
                             }
+                            .buttonStyle(TactileButtonStyle(pressedScale: 0.97))
                             .disabled(!canConnect)
 
                             if spotifyAuth.isConnected {
                                 Button(role: .destructive) {
+                                    Haptics.soft()
                                     spotifyAuth.disconnect()
                                     clientIDText = ""
                                     SpotifyClientIDStore.stored = nil
                                 } label: {
                                     Text("Disconnect")
                                         .font(.system(size: 15, weight: .semibold))
-                                        .frame(minHeight: 48)
+                                        .frame(minHeight: 50)
                                         .padding(.horizontal, 16)
                                         .background(AppTheme.surface(scheme))
                                         .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
-                                        .overlay(RoundedRectangle(cornerRadius: 14, style: .continuous).stroke(AppTheme.border(scheme), lineWidth: 1))
+                                        .overlay(RoundedRectangle(cornerRadius: 14, style: .continuous).stroke(AppTheme.rim(scheme), lineWidth: 0.75))
                                 }
+                                .buttonStyle(TactileButtonStyle(pressedScale: 0.96, haptic: false))
                             }
                         }
 
-                        // Progressive Disclosure for BYO Client ID (403 beta limit bypass)
                         DisclosureGroup(
                             isExpanded: $showCustomID,
                             content: {
@@ -104,22 +107,26 @@ struct SpotifySetupView: View {
 
                                     Button {
                                         UIPasteboard.general.string = SpotifyAuth.redirectURI
-                                        copiedURI = true
-                                        DispatchQueue.main.asyncAfter(deadline: .now() + 2) {
-                                            copiedURI = false
-                                        }
+                                        Haptics.success()
+                                        toast = SonnerToastItem(
+                                            icon: "checkmark.circle.fill",
+                                            message: "Copied \(SpotifyAuth.redirectURI)",
+                                            tint: Color(hex: 0x1DB954),
+                                            undoTitle: nil,
+                                            undoAction: nil
+                                        )
                                     } label: {
                                         HStack(spacing: 6) {
-                                            Image(systemName: copiedURI ? "checkmark.circle.fill" : "doc.on.doc")
-                                            Text(copiedURI ? "Copied \(SpotifyAuth.redirectURI)" : "Copy \(SpotifyAuth.redirectURI)")
+                                            Image(systemName: "doc.on.doc")
+                                            Text("Copy \(SpotifyAuth.redirectURI)")
                                                 .font(.caption.weight(.bold).monospaced())
                                         }
-                                        .foregroundColor(copiedURI ? AppTheme.ok : AppTheme.fg(scheme))
+                                        .foregroundColor(AppTheme.fg(scheme))
                                         .padding(.horizontal, 12)
-                                        .padding(.vertical, 8)
+                                        .padding(.vertical, 9)
                                         .background(Capsule().fill(AppTheme.surfaceElevated(scheme)))
                                     }
-                                    .buttonStyle(.plain)
+                                    .buttonStyle(TactileButtonStyle(haptic: false))
 
                                     stepRow(number: "4", text: "Copy your Client ID and paste it below.")
 
@@ -138,11 +145,12 @@ struct SpotifySetupView: View {
                                         Text("Save Custom ID & Connect")
                                             .font(.system(size: 14, weight: .bold))
                                             .frame(maxWidth: .infinity)
-                                            .frame(minHeight: 44)
+                                            .frame(minHeight: 46)
                                             .background(AppTheme.surfaceElevated(scheme))
                                             .foregroundColor(AppTheme.fg(scheme))
                                             .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
                                     }
+                                    .buttonStyle(TactileButtonStyle(pressedScale: 0.97))
                                     .disabled(trimmedClientID.isEmpty || isConnecting)
                                 }
                                 .padding(.top, 12)
@@ -154,12 +162,16 @@ struct SpotifySetupView: View {
                             }
                         )
                         .padding(16)
-                        .background(RoundedRectangle(cornerRadius: 16, style: .continuous).fill(AppTheme.surface(scheme)))
-                        .overlay(RoundedRectangle(cornerRadius: 16, style: .continuous).stroke(AppTheme.border(scheme), lineWidth: 1))
+                        .background(RoundedRectangle(cornerRadius: 18, style: .continuous).fill(AppTheme.surface(scheme)))
+                        .overlay(RoundedRectangle(cornerRadius: 18, style: .continuous).stroke(AppTheme.rim(scheme), lineWidth: 0.75))
                     }
                     .padding(.horizontal, 20)
-                    .padding(.bottom, 30)
+                    .padding(.bottom, 64)
                 }
+
+                SonnerToastBanner(toast: $toast)
+                    .padding(.horizontal, 18)
+                    .padding(.bottom, 16)
             }
             .navigationTitle("Connect Spotify")
             .navigationBarTitleDisplayMode(.inline)
@@ -184,11 +196,11 @@ struct SpotifySetupView: View {
             do {
                 try await spotifyAuth.connect()
                 isConnecting = false
+                Haptics.success()
                 onConnected?()
                 dismiss()
             } catch {
                 if savingCustomID {
-                    // Restore previous Client ID on cancelled/failed custom connect
                     SpotifyClientIDStore.stored = previousCustomID
                 }
                 isConnecting = false

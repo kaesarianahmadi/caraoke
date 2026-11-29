@@ -7,11 +7,12 @@ import RevenueCat
 /// Purchase Manager supporting RevenueCat + StoreKit 2:
 /// - Connects to RevenueCat backend if configured (or API key set in Secrets)
 /// - Native StoreKit 2 transactions as source of truth
-/// - Provides entitlement state, product loading, and purchase processing
+/// - Provides entitlement state, product loading, dynamic savings, and trial copy
 @MainActor
 final class PurchaseManager: ObservableObject {
 
     @Published private(set) var products: [Product] = []
+    @Published private(set) var isLoadingProducts = true
     @Published private(set) var isEntitled = false
     @Published private(set) var loadFailed = false
     @Published private(set) var purchaseInFlight = false
@@ -27,8 +28,6 @@ final class PurchaseManager: ObservableObject {
             #if DEBUG
             Purchases.configure(withAPIKey: key)
             #else
-            // RevenueCat throws fatalError in Release builds if a "test_" API key is used.
-            // Only configure RevenueCat in Release builds when a production Apple key ("appl_") is present.
             if !key.hasPrefix("test_") {
                 Purchases.configure(withAPIKey: key)
             }
@@ -55,8 +54,9 @@ final class PurchaseManager: ObservableObject {
     }
 
     func loadProducts() async {
-        // StoreKit products provide the storefront-localized price.
-
+        isLoadingProducts = true
+        loadFailed = false
+        defer { isLoadingProducts = false }
         do {
             products = try await Product.products(for: CaraokeProducts.all.sorted())
             loadFailed = products.isEmpty
@@ -65,7 +65,6 @@ final class PurchaseManager: ObservableObject {
         }
     }
 
-    /// Purchase execution via RevenueCat / StoreKit 2
     @discardableResult
     func purchase(_ product: Product) async -> Bool {
         guard !purchaseInFlight else { return false }
@@ -102,7 +101,6 @@ final class PurchaseManager: ObservableObject {
         }
         #endif
 
-        // Native StoreKit 2 path
         do {
             let result = try await product.purchase()
             switch result {
@@ -170,30 +168,68 @@ final class PurchaseManager: ObservableObject {
         isEntitled = CaraokeProducts.isEntitled(productIDs: owned)
     }
 
+    func product(for productID: String) -> Product? {
+        products.first(where: { $0.id == productID })
+    }
+
     func priceText(for offer: PlanOffer) -> String {
-        guard let product = products.first(where: { $0.id == offer.productID }) else {
-            return "Unavailable"
+        if let product = product(for: offer.productID) {
+            return product.displayPrice
         }
-        return product.displayPrice
+        return isLoadingProducts ? "—" : "Unavailable"
+    }
+
+    /// Dynamically computes annual discount vs 12× monthly storefront price (e.g. 58%).
+    var yearlySavingsPercent: Int? {
+        guard let monthly = product(for: CaraokeProducts.monthly),
+              let yearly = product(for: CaraokeProducts.yearly) else {
+            return nil
+        }
+        let annualized = NSDecimalNumber(decimal: monthly.price * 12).doubleValue
+        let annual = NSDecimalNumber(decimal: yearly.price).doubleValue
+        guard annualized > 0, annual < annualized else { return nil }
+        return Int(round(((annualized - annual) / annualized) * 100))
+    }
+
+    func hasFreeTrial(for productID: String) -> Bool {
+        product(for: productID)?.subscription?.introductoryOffer?.paymentMode == .freeTrial
+    }
+
+    func freeTrialLabel(for productID: String) -> String? {
+        guard let intro = product(for: productID)?.subscription?.introductoryOffer,
+              intro.paymentMode == .freeTrial else {
+            return nil
+        }
+        let count = intro.period.value * intro.periodCount
+        let singularUnit: String
+        switch intro.period.unit {
+        case .day: singularUnit = "Day"
+        case .week: singularUnit = "Week"
+        case .month: singularUnit = "Month"
+        case .year: singularUnit = "Year"
+        @unknown default: singularUnit = "Period"
+        }
+        return "\(count)-\(singularUnit) Free Trial"
     }
 
     func introOfferDescription(for productID: String) -> String? {
-        guard let product = products.first(where: { $0.id == productID }),
+        guard let product = product(for: productID),
               let intro = product.subscription?.introductoryOffer else {
             return nil
         }
-        let unit: String
-        switch intro.period.unit {
-        case .day: unit = intro.period.value == 1 ? "day" : "days"
-        case .week: unit = intro.period.value == 1 ? "week" : "weeks"
-        case .month: unit = intro.period.value == 1 ? "month" : "months"
-        case .year: unit = intro.period.value == 1 ? "year" : "years"
-        @unknown default: unit = "period"
-        }
         let count = intro.period.value * intro.periodCount
-        if intro.paymentMode == .freeTrial {
-            return "\(count)-\(unit) free trial"
+        let singularUnit: String
+        let pluralUnit: String
+        switch intro.period.unit {
+        case .day: singularUnit = "day"; pluralUnit = count == 1 ? "day" : "days"
+        case .week: singularUnit = "week"; pluralUnit = count == 1 ? "week" : "weeks"
+        case .month: singularUnit = "month"; pluralUnit = count == 1 ? "month" : "months"
+        case .year: singularUnit = "year"; pluralUnit = count == 1 ? "year" : "years"
+        @unknown default: singularUnit = "period"; pluralUnit = "periods"
         }
-        return "\(intro.displayPrice) for \(count) \(unit)"
+        if intro.paymentMode == .freeTrial {
+            return "\(count)-\(singularUnit) free trial"
+        }
+        return "\(intro.displayPrice) for \(count) \(pluralUnit)"
     }
 }

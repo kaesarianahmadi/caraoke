@@ -1,9 +1,10 @@
 import SwiftUI
 import UIKit
 
-/// Settings screen: 4 coherent groups (Music Sources, Cockpit & Display, Caraoke Plus, Guidance & About).
+/// Settings screen: 4 coherent groups (Music Sources, Display & Surfaces, Caraoke Plus, Guidance & About).
 struct SettingsView: View {
     @ObservedObject var model: RideModeViewModel
+    @ObservedObject var purchases: PurchaseManager
     var presentingPaywall: Binding<Bool>
     @ObservedObject var spotifyAuth: SpotifyAuth
 
@@ -12,7 +13,6 @@ struct SettingsView: View {
 
     @AppStorage(AppearanceSettings.storageKey) private var appearanceRaw: String = AppearanceMode.auto.rawValue
     @AppStorage(AppearanceSettings.boldTextKey) private var boldText = true
-    @AppStorage(AppearanceSettings.homeLayoutKey) private var layoutRaw = HomeLayoutMode.stageFocus.rawValue
     @AppStorage(AppearanceSettings.backdropStyleKey) private var backdropRaw = LyricsBackdropStyle.ambientCover.rawValue
     @AppStorage(AppearanceSettings.showTranslationsKey) private var showTranslations = true
     @AppStorage(AppearanceSettings.autoOpenLyricsKey) private var autoOpenLyrics = false
@@ -23,6 +23,13 @@ struct SettingsView: View {
         AppearanceMode(rawValue: appearanceRaw) ?? .auto
     }
 
+    private var appearanceBinding: Binding<AppearanceMode> {
+        Binding(
+            get: { AppearanceMode(rawValue: appearanceRaw) ?? .auto },
+            set: { appearanceRaw = $0.rawValue }
+        )
+    }
+
     var body: some View {
         ZStack {
             AppTheme.bg(scheme).ignoresSafeArea()
@@ -30,13 +37,13 @@ struct SettingsView: View {
             ScrollView(showsIndicators: false) {
                 VStack(alignment: .leading, spacing: 22) {
                     musicSourcesSection
-                    cockpitDisplaySection
+                    displaySection
                     caraokePlusSection
                     guidanceAboutSection
                     versionFootnote
                 }
-                .padding(.horizontal, 16)
-                .padding(.top, 8)
+                .padding(.horizontal, 18)
+                .padding(.top, 10)
                 .padding(.bottom, 32)
             }
         }
@@ -50,6 +57,10 @@ struct SettingsView: View {
                 AppearanceSettings.apply(mode: mode)
             }
         }
+        .onChange(of: boldText) { _, newValue in
+            SharedWidgetStore.updateSettings(reloadReason: "settings-changed") { $0.boldText = newValue }
+            model.refreshAppearanceSettings()
+        }
         .onChange(of: spotifyAuth.isConnected) { _, connected in
             if !connected, model.activeSource == .spotify {
                 model.selectMusicSource(.appleMusic)
@@ -59,9 +70,11 @@ struct SettingsView: View {
             SpotifySetupView(spotifyAuth: spotifyAuth, onConnected: {
                 model.selectMusicSource(.spotify)
             })
+            .environment(\.legibilityWeight, .regular)
         }
         .sheet(isPresented: $showOnboarding) {
             OnboardingView(onDismiss: { showOnboarding = false })
+                .environment(\.legibilityWeight, .regular)
         }
     }
 
@@ -82,10 +95,11 @@ struct SettingsView: View {
                     badge: model.activeSource == .auto ? "Active" : nil,
                     badgeColor: AppTheme.ok
                 ) {
+                    Haptics.selection()
                     model.selectMusicSource(.auto)
                 }
 
-                Divider().overlay(AppTheme.border(scheme))
+                Divider().overlay(AppTheme.rim(scheme))
 
                 sourceRow(
                     title: "Apple Music",
@@ -94,6 +108,7 @@ struct SettingsView: View {
                     badge: model.appleMusicAuthDenied ? "Denied" : (model.activeSource == .appleMusic ? "Active" : nil),
                     badgeColor: model.appleMusicAuthDenied ? AppTheme.err : AppTheme.ok
                 ) {
+                    Haptics.selection()
                     if model.appleMusicAuthDenied, let url = URL(string: UIApplication.openSettingsURLString) {
                         UIApplication.shared.open(url)
                     } else {
@@ -101,7 +116,7 @@ struct SettingsView: View {
                     }
                 }
 
-                Divider().overlay(AppTheme.border(scheme))
+                Divider().overlay(AppTheme.rim(scheme))
 
                 HStack(spacing: 12) {
                     SpotifyLogo(size: 28)
@@ -130,14 +145,18 @@ struct SettingsView: View {
                             .foregroundColor(AppTheme.muted(scheme))
                             .frame(width: 34, height: 34)
                             .background(Circle().fill(AppTheme.surfaceElevated(scheme)))
+                            .frame(width: 44, height: 44)
+                            .contentShape(Rectangle())
                     }
-                    .buttonStyle(.plain)
+                    .buttonStyle(TactileButtonStyle(pressedScale: 0.9))
                     .accessibilityLabel("Configure Spotify")
                 }
-                .padding(.horizontal, 14)
-                .padding(.vertical, 12)
+                .padding(.leading, 14)
+                .padding(.trailing, 8)
+                .padding(.vertical, 6)
                 .contentShape(Rectangle())
                 .onTapGesture {
+                    Haptics.selection()
                     if spotifyAuth.isConnected && !spotifyAuth.needsReconnect && !model.spotifyNeedsAllowlist {
                         model.selectMusicSource(.spotify)
                     } else {
@@ -195,48 +214,29 @@ struct SettingsView: View {
             .padding(.vertical, 12)
             .contentShape(Rectangle())
         }
-        .buttonStyle(.plain)
+        .buttonStyle(TactileButtonStyle(pressedScale: 0.985, haptic: false))
     }
 
-    // MARK: - 2. Cockpit & Display
+    // MARK: - 2. Display & Surfaces
 
-    private var cockpitDisplaySection: some View {
-        sectionGroup(title: "Cockpit & Display") {
+    private var displaySection: some View {
+        sectionGroup(title: "Display & Surfaces") {
             VStack(spacing: 0) {
-                HStack {
+                HStack(spacing: 10) {
                     Text("Appearance")
                         .font(.subheadline.weight(.medium))
                         .foregroundColor(AppTheme.fg(scheme))
                     Spacer()
-                    Picker("Appearance", selection: $appearanceRaw) {
-                        ForEach(AppearanceMode.allCases) { mode in
-                            Text(mode.shortLabel).tag(mode.rawValue)
-                        }
-                    }
-                    .pickerStyle(.segmented)
-                    .frame(width: 190)
+                    AnimatedSegmentedBar(
+                        options: AppearanceMode.allCases,
+                        selection: appearanceBinding
+                    ) { $0.shortLabel }
+                    .frame(width: 192)
                 }
                 .padding(.horizontal, 14)
-                .padding(.vertical, 11)
+                .padding(.vertical, 10)
 
-                Divider().overlay(AppTheme.border(scheme))
-
-                HStack {
-                    Text("Home Layout")
-                        .font(.subheadline.weight(.medium))
-                        .foregroundColor(AppTheme.fg(scheme))
-                    Spacer()
-                    Picker("Home Layout", selection: $layoutRaw) {
-                        ForEach(HomeLayoutMode.allCases) { mode in
-                            Text(mode.title).tag(mode.rawValue)
-                        }
-                    }
-                    .pickerStyle(.menu)
-                }
-                .padding(.horizontal, 14)
-                .padding(.vertical, 11)
-
-                Divider().overlay(AppTheme.border(scheme))
+                Divider().overlay(AppTheme.rim(scheme))
 
                 HStack {
                     Text("Lyrics Backdrop")
@@ -253,34 +253,34 @@ struct SettingsView: View {
                 .padding(.horizontal, 14)
                 .padding(.vertical, 11)
 
-                Divider().overlay(AppTheme.border(scheme))
+                Divider().overlay(AppTheme.rim(scheme))
 
                 Toggle("Bold Lyrics", isOn: $boldText)
                     .font(.subheadline.weight(.medium))
                     .padding(.horizontal, 14)
                     .padding(.vertical, 10)
 
-                Divider().overlay(AppTheme.border(scheme))
+                Divider().overlay(AppTheme.rim(scheme))
 
                 Toggle("Bilingual Translations", isOn: $showTranslations)
                     .font(.subheadline.weight(.medium))
                     .padding(.horizontal, 14)
                     .padding(.vertical, 10)
 
-                Divider().overlay(AppTheme.border(scheme))
+                Divider().overlay(AppTheme.rim(scheme))
 
                 Toggle("Open Full Lyrics on Launch", isOn: $autoOpenLyrics)
                     .font(.subheadline.weight(.medium))
                     .padding(.horizontal, 14)
                     .padding(.vertical, 10)
 
-                Divider().overlay(AppTheme.border(scheme))
+                Divider().overlay(AppTheme.rim(scheme))
 
                 NavigationLink {
                     WidgetSettingsView(model: model)
                 } label: {
                     HStack {
-                        Text("Surfaces & Widgets")
+                        Text("Surface Studio & Widgets")
                             .font(.subheadline.weight(.medium))
                             .foregroundColor(AppTheme.fg(scheme))
                         Spacer()
@@ -292,12 +292,12 @@ struct SettingsView: View {
                     .padding(.vertical, 13)
                     .contentShape(Rectangle())
                 }
-                .buttonStyle(.plain)
+                .buttonStyle(TactileButtonStyle(pressedScale: 0.985))
             }
         }
     }
 
-    // MARK: - 3. Caraoke Plus
+    // MARK: - 3. Caraoke Plus (Entitlement-Aware)
 
     private var caraokePlusSection: some View {
         sectionGroup(title: "Caraoke Plus") {
@@ -307,17 +307,19 @@ struct SettingsView: View {
                 HStack(spacing: 12) {
                     ZStack {
                         Circle()
-                            .fill(AppTheme.accent(scheme).opacity(0.18))
-                            .frame(width: 34, height: 34)
-                        Image(systemName: "crown.fill")
-                            .font(.system(size: 15, weight: .bold))
-                            .foregroundColor(AppTheme.accent(scheme))
+                            .fill((purchases.isEntitled ? AppTheme.ok : AppTheme.accent(scheme)).opacity(0.16))
+                            .frame(width: 36, height: 36)
+                        Image(systemName: purchases.isEntitled ? "checkmark.seal.fill" : "crown.fill")
+                            .font(.system(size: 16, weight: .bold))
+                            .foregroundColor(purchases.isEntitled ? AppTheme.ok : AppTheme.accent(scheme))
                     }
                     VStack(alignment: .leading, spacing: 2) {
-                        Text("Caraoke Plus")
+                        Text(purchases.isEntitled ? "Caraoke Plus Active" : "Caraoke Plus")
                             .font(.subheadline.weight(.bold))
                             .foregroundColor(AppTheme.fg(scheme))
-                        Text("3-day free trial · CarPlay, Island & Widgets")
+                        Text(purchases.isEntitled
+                             ? "Unlocked · Manage or restore plans"
+                             : "3-day free trial · CarPlay, Island & Widgets")
                             .font(.caption)
                             .foregroundColor(AppTheme.muted(scheme))
                     }
@@ -330,7 +332,7 @@ struct SettingsView: View {
                 .padding(.vertical, 12)
                 .contentShape(Rectangle())
             }
-            .buttonStyle(.plain)
+            .buttonStyle(TactileButtonStyle(pressedScale: 0.985))
         }
     }
 
@@ -344,24 +346,24 @@ struct SettingsView: View {
                 } label: {
                     navRowLabel(icon: "book.closed.fill", title: "Visual Setup Guide")
                 }
-                .buttonStyle(.plain)
+                .buttonStyle(TactileButtonStyle(pressedScale: 0.985))
 
-                Divider().overlay(AppTheme.border(scheme))
+                Divider().overlay(AppTheme.rim(scheme))
 
                 Button {
                     showOnboarding = true
                 } label: {
                     navRowLabel(icon: "sparkles.rectangle.stack.fill", title: "Replay Welcome Tour")
                 }
-                .buttonStyle(.plain)
+                .buttonStyle(TactileButtonStyle(pressedScale: 0.985))
 
-                Divider().overlay(AppTheme.border(scheme))
+                Divider().overlay(AppTheme.rim(scheme))
 
                 Link(destination: URL(string: "https://caraokeapp.com/privacy")!) {
                     navRowLabel(icon: "hand.raised.fill", title: "Privacy Policy", external: true)
                 }
 
-                Divider().overlay(AppTheme.border(scheme))
+                Divider().overlay(AppTheme.rim(scheme))
 
                 Link(destination: URL(string: "https://caraokeapp.com/terms")!) {
                     navRowLabel(icon: "doc.text.fill", title: "Terms of Use", external: true)
@@ -401,14 +403,14 @@ struct SettingsView: View {
 
     private func sectionGroup<Content: View>(title: String, @ViewBuilder content: () -> Content) -> some View {
         VStack(alignment: .leading, spacing: 8) {
-            Text(title.uppercased())
-                .font(.caption.weight(.bold))
+            Text(title)
+                .font(.subheadline.weight(.semibold))
                 .foregroundColor(AppTheme.muted(scheme))
                 .padding(.leading, 4)
 
             content()
                 .background(RoundedRectangle(cornerRadius: 18, style: .continuous).fill(AppTheme.surface(scheme)))
-                .overlay(RoundedRectangle(cornerRadius: 18, style: .continuous).stroke(AppTheme.border(scheme), lineWidth: 1))
+                .overlay(RoundedRectangle(cornerRadius: 18, style: .continuous).stroke(AppTheme.rim(scheme), lineWidth: 0.75))
         }
     }
 }

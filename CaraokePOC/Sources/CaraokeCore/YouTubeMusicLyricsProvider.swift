@@ -250,23 +250,30 @@ final class YouTubeMusicLyricsProvider: LyricsRepository {
                   let startStr = cueRange["startTimeMilliseconds"] as? String,
                   let startMs = Int(startStr)
             else { continue }
-            rawLines.append(LyricLine(startMs: startMs, text: text))
+            let endMs = (cueRange["endTimeMilliseconds"] as? String).flatMap(Int.init).flatMap { $0 > startMs ? $0 : nil }
+            rawLines.append(LyricLine(startMs: startMs, text: text, endMs: endMs))
         }
 
         guard !rawLines.isEmpty else { return nil }
 
         rawLines.sort { $0.startMs < $1.startMs }
+        let filtered = LRCParser.filterCredits(rawLines) { $0.text }
         var cleanLines: [LyricLine] = []
         var lastMs = -1
-        for line in rawLines {
+        for line in filtered {
             var ms = line.startMs
             if ms <= lastMs {
                 ms = lastMs + 1
             }
-            cleanLines.append(LyricLine(startMs: ms, text: line.text))
+            let adjustedEnd = line.endMs.map { max(ms + 1, $0) }
+            cleanLines.append(LyricLine(startMs: ms, text: line.text, endMs: adjustedEnd))
             lastMs = ms
         }
 
-        return LyricTrack(lines: cleanLines)
+        return LyricTrack(
+            lines: cleanLines,
+            compactPhrases: LyricSegmenter.segmentTimedLines(cleanLines, maxWords: 4),
+            hasWordTiming: false
+        )
     }
 }

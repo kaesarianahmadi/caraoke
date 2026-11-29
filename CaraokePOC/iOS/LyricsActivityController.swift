@@ -13,7 +13,7 @@ final class CaraokeActivityController {
     /// Rapid line changes are coalesced (never dropped) to one update per
     /// this interval; the newest line always lands, at worst this late.
     /// Track changes and play/pause flips always send immediately.
-    static let minLineUpdateInterval: TimeInterval = 0.25
+    static let minLineUpdateInterval: TimeInterval = 0.6
 
     private static let log = Logger(subsystem: "com.caraoke.poc", category: "activity")
 
@@ -24,15 +24,10 @@ final class CaraokeActivityController {
     private var policy = ActivityUpdatePolicy()
     private var throttle = ActivityUpdateThrottle(minInterval: CaraokeActivityController.minLineUpdateInterval)
     private var stateWatcher: Task<Void, Never>?
-    private var pushTokenTask: Task<Void, Never>?
     private var pendingTask: Task<Void, Never>?
     private var pendingContent: LyricsActivityAttributes.ContentState?
     private var lastSentTrackKey: String?
     private var lastSentIsPlaying: Bool?
-
-    /// Delivers the activity's APNs push token as it arrives/rotates, so the
-    /// relay client can register the app-side session (mechanism #2).
-    var onPushToken: ((Data) -> Void)?
 
     /// Human-readable status for the ride screen. Every path that could
     /// silently prevent the activity from appearing reports here — a no-show
@@ -178,27 +173,12 @@ final class CaraokeActivityController {
             return
         }
         do {
-            // pushType: .token makes the activity receive an APNs push token
-            // that a server can use to UPDATE it (mechanism #2 relay). The
-            // widget is unchanged — a pushed ContentState renders exactly like
-            // a local update. (`.liveActivity` is only for push-to-START.)
-            let requested: Activity<LyricsActivityAttributes>
-            do {
-                requested = try Activity.request(
-                    attributes: LyricsActivityAttributes(),
-                    content: ActivityContent(state: Self.content(from: snapshot),
-                                             staleDate: Self.staleDate(for: snapshot, at: Date())),
-                    pushType: .token
-                )
-                onDiagnostic?("Live Activity started (push-capable)")
-            } catch {
-                requested = try Activity.request(
-                    attributes: LyricsActivityAttributes(),
-                    content: ActivityContent(state: Self.content(from: snapshot),
-                                             staleDate: Self.staleDate(for: snapshot, at: Date()))
-                )
-                onDiagnostic?("Live Activity started (no push: \(error.localizedDescription))")
-            }
+            let requested = try Activity.request(
+                attributes: LyricsActivityAttributes(),
+                content: ActivityContent(state: Self.content(from: snapshot),
+                                         staleDate: Self.staleDate(for: snapshot, at: Date()))
+            )
+            onDiagnostic?("Live Activity started (on-device sync)")
             attach(requested, snapshot: snapshot)
         } catch {
             Self.log.error("Activity.request failed: \(error.localizedDescription, privacy: .public)")
@@ -209,7 +189,6 @@ final class CaraokeActivityController {
     private func attach(_ activity: Activity<LyricsActivityAttributes>, snapshot: LyricSnapshot) {
         self.activity = activity
         watch(activity)
-        observePushToken(activity)
         throttle.noteSent(now: Date())
         let key = Self.trackKey(for: snapshot)
         lastSentTrackKey = key
@@ -217,20 +196,6 @@ final class CaraokeActivityController {
         policy.seed(trackKey: key, lineIndex: snapshot.lineIndex, isPlaying: snapshot.isPlaying,
                     status: snapshot.status.rawValue, currentLine: snapshot.currentLine)
         reportState(activity.activityState)
-    }
-
-    /// Streams the activity's push token (APNs tokens rotate; a fresh token
-    /// invalidates the old one, so the relay must re-register on each emit).
-    /// `pushTokenUpdates` is the async sequence; `pushToken` is a one-shot
-    /// `Data?` and NOT iterable.
-    private func observePushToken(_ requested: Activity<LyricsActivityAttributes>) {
-        pushTokenTask?.cancel()
-        pushTokenTask = Task { [weak self] in
-            for await token in requested.pushTokenUpdates {
-                guard !Task.isCancelled, let self, self.activity?.id == requested.id else { return }
-                self.onPushToken?(token)
-            }
-        }
     }
 
     /// The system can end or dismiss the activity without asking us (user
@@ -273,11 +238,15 @@ final class CaraokeActivityController {
         await lifecycleTask?.value
     }
 
+    /// Forces the next `sync(snapshot:)` call to emit a fresh `ContentState`
+    /// even when the lyric line index hasn't changed (e.g. toggling Bold Lyrics).
+    func invalidatePolicy() {
+        policy.reset()
+    }
+
     private func detach() {
         stateWatcher?.cancel()
         stateWatcher = nil
-        pushTokenTask?.cancel()
-        pushTokenTask = nil
         cancelPendingUpdate()
         activity = nil
         policy.reset()
@@ -291,6 +260,17 @@ final class CaraokeActivityController {
 
     private static func content(from snapshot: LyricSnapshot) -> LyricsActivityAttributes.ContentState {
         let safeProgress = snapshot.progress.isFinite ? max(0, min(1, snapshot.progress)) : 0
+        let now = Date()
+        let startDate: Date?
+        let endDate: Date?
+        if let dur = snapshot.durationMs, dur > 0 {
+            let start = now.addingTimeInterval(-Double(max(0, snapshot.positionMs)) / 1000.0)
+            startDate = start
+            endDate = start.addingTimeInterval(Double(dur) / 1000.0)
+        } else {
+            startDate = nil
+            endDate = nil
+        }
         return LyricsActivityAttributes.ContentState(
             title: snapshot.title,
             artist: snapshot.artist,
@@ -304,28 +284,16 @@ final class CaraokeActivityController {
             status: snapshot.status.rawValue,
             positionMs: snapshot.positionMs,
             durationMs: snapshot.durationMs,
-            boldText: UserDefaults.standard.object(forKey: AppearanceSettings.boldTextKey) as? Bool ?? true
+            boldText: UserDefaults.standard.object(forKey: AppearanceSettings.boldTextKey) as? Bool ?? true,
+            artworkColorHex: snapshot.artworkColorHex,
+            trackStartDate: startDate,
+            trackEndDate: endDate
         )
     }
 
-    /// The moment this content stops being trustworthy. Coverage can arrive from
-    /// two directions — the app process while it is alive, and the relay's APNs
-    /// pushes while it is not — so the budget is shared by both.
-    ///
-    /// Why it matters: every update used to be sent with `staleDate: nil`, which
-    /// declares the content permanently valid. A stalled activity then looked
-    /// live to the system *and* to the user — no dimming, no refresh, nothing on
-    /// screen saying the lyrics had stopped. With a bounded date the system fades
-    /// content when updates genuinely stop, so a freeze becomes visible instead
-    /// of silent.
-    ///
-    /// While playing the activity is re-fed within a line or two (the relay
-    /// pushes per line, the app coalesces to 1.5 s), so the grace is generous —
-    /// fading a healthy activity mid-song would be its own bug. It is still
-    /// bounded by the track's remaining time: a content state that outlives its
-    /// own track is certainly wrong. A paused activity is deliberately kept alive
-    /// (a red-light pause is minutes, not seconds) but must not claim freshness
-    /// forever if the app dies while paused.
+    /// Bounded freshness window so a stalled activity dims visibly instead of
+    /// pretending to be live forever. On-device `RefreshLyricsIntent` updates
+    /// refresh this on every lyric boundary while playing.
     private static func staleDate(forContent content: LyricsActivityAttributes.ContentState,
                                   at now: Date = Date()) -> Date {
         let grace: TimeInterval

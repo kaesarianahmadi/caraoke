@@ -144,13 +144,10 @@ struct LyricTileView: View {
     /// The app's "Bold Text" switch. Widget callers pass
     /// `payload.settings.boldText`; in-app callers pass their `@AppStorage`.
     var boldText: Bool = true
-    /// Bold Text accessibility — the system-level bold. It stacks on top of
-    /// faces that already carry bold, so it drops ours down the same way the
-    /// switch does (the double-bold defect).
-    @Environment(\.legibilityWeight) private var legibilityWeight
 
-    /// True when OUR bold faces may render bold.
-    private var bold: Bool { boldText && legibilityWeight != .bold }
+    /// Driven exclusively by Caraoke's own Bold Lyrics setting (system Bold Text
+    /// is isolated via `.environment(\.legibilityWeight, .regular)` at surface roots).
+    private var bold: Bool { boldText }
 
     private var colors: LyricTilePalette { palette ?? .activity }
 
@@ -775,7 +772,7 @@ struct LyricTileView: View {
     private var artwork: some View {
         Button(intent: ResyncWidgetIntent()) {
             Group {
-                if let data = artworkData, let img = UIImage(data: data) {
+                if let img = ArtworkImageCache.shared.image(for: artworkData) {
                     Image(uiImage: img)
                         .resizable()
                         .scaledToFill()

@@ -1,6 +1,8 @@
 import SwiftUI
+import UIKit
 
-/// Segmented visual setup & troubleshooting guide replacing the old prose wall.
+/// Visual setup & troubleshooting guide with animated topic pills, BlurCrossfade
+/// transitions, Light Mode-safe diagrams, accurate on-device sync copy, and Sonner toast.
 struct HelpView: View {
     enum Topic: String, CaseIterable, Identifiable {
         case quickStart = "Quick Start"
@@ -12,36 +14,52 @@ struct HelpView: View {
     }
 
     @State private var topic: Topic = .quickStart
-    @State private var copiedURI = false
+    @State private var toast: SonnerToastItem? = nil
+    @Namespace private var topicPillNS
     @Environment(\.colorScheme) private var scheme
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     var body: some View {
-        ZStack {
+        ZStack(alignment: .bottom) {
             AppTheme.bg(scheme).ignoresSafeArea()
 
             VStack(spacing: 0) {
                 ScrollView(.horizontal, showsIndicators: false) {
                     HStack(spacing: 8) {
                         ForEach(Topic.allCases) { item in
+                            let selected = topic == item
                             Button {
-                                topic = item
+                                guard topic != item else { return }
+                                Haptics.selection()
+                                if reduceMotion {
+                                    topic = item
+                                } else {
+                                    withAnimation(.spring(response: 0.28, dampingFraction: 0.88)) {
+                                        topic = item
+                                    }
+                                }
                             } label: {
                                 Text(item.rawValue)
-                                    .font(.caption.weight(topic == item ? .bold : .medium))
-                                    .foregroundColor(topic == item ? .black : AppTheme.fg(scheme))
+                                    .font(.caption.weight(selected ? .bold : .medium))
+                                    .foregroundColor(selected ? AppTheme.onAccent(scheme) : AppTheme.fg(scheme))
                                     .padding(.horizontal, 14)
                                     .padding(.vertical, 8)
-                                    .background(
-                                        Capsule().fill(topic == item ? AppTheme.accent(scheme) : AppTheme.surface(scheme))
-                                    )
-                                    .overlay(
-                                        Capsule().stroke(topic == item ? Color.clear : AppTheme.border(scheme), lineWidth: 1)
-                                    )
+                                    .background {
+                                        if selected {
+                                            Capsule()
+                                                .fill(AppTheme.accent(scheme))
+                                                .matchedGeometryEffect(id: "helpTopicPill", in: topicPillNS)
+                                        } else {
+                                            Capsule()
+                                                .fill(AppTheme.surface(scheme))
+                                                .overlay(Capsule().stroke(AppTheme.rim(scheme), lineWidth: 0.75))
+                                        }
+                                    }
                             }
-                            .buttonStyle(.plain)
+                            .buttonStyle(TactileButtonStyle(pressedScale: 0.94, haptic: false))
                         }
                     }
-                    .padding(.horizontal, 16)
+                    .padding(.horizontal, 18)
                     .padding(.vertical, 10)
                 }
 
@@ -51,9 +69,18 @@ struct HelpView: View {
                         topicSteps
                         docsLink
                     }
-                    .padding(16)
+                    .id(topic)
+                    .transition(.blurCrossfade(reduceMotion: reduceMotion))
+                    .padding(.horizontal, 18)
+                    .padding(.vertical, 12)
+                    .padding(.bottom, 54)
                 }
+                .animation(reduceMotion ? nil : .easeOut(duration: 0.2), value: topic)
             }
+
+            SonnerToastBanner(toast: $toast)
+                .padding(.horizontal, 18)
+                .padding(.bottom, 16)
         }
         .navigationTitle("Setup & Help")
         .navigationBarTitleDisplayMode(.inline)
@@ -63,7 +90,7 @@ struct HelpView: View {
     private var topicDiagram: some View {
         switch topic {
         case .quickStart:
-            diagramCard(title: "3-Zone Cockpit") {
+            diagramCard(title: "Home Overview") {
                 VStack(spacing: 8) {
                     HStack {
                         Text("Live Lyrics")
@@ -75,11 +102,11 @@ struct HelpView: View {
                     RoundedRectangle(cornerRadius: 10, style: .continuous)
                         .fill(Color.white.opacity(0.08))
                         .frame(height: 44)
-                        .overlay(Text("Stage Card — Tap to expand").font(.caption).foregroundColor(.white.opacity(0.75)))
+                        .overlay(Text("Surface Preview · Island / Lock / CarPlay / Widget").font(.caption2).foregroundColor(.white.opacity(0.78)))
                     RoundedRectangle(cornerRadius: 10, style: .continuous)
                         .fill(Color.white.opacity(0.12))
                         .frame(height: 32)
-                        .overlay(Text("Docked Console · ⏮ ⏯ ⏭ · Source").font(.caption2).foregroundColor(.white.opacity(0.85)))
+                        .overlay(Text("Bottom Player Bar · Tap for Full Lyrics").font(.caption2).foregroundColor(.white.opacity(0.85)))
                 }
             }
 
@@ -114,18 +141,18 @@ struct HelpView: View {
             }
 
         case .lockedPhone:
-            diagramCard(title: "Relay + Resync") {
+            diagramCard(title: "On-Device Sync + Resync") {
                 HStack(spacing: 12) {
                     Image(systemName: "lock.iphone")
                         .font(.title2)
                         .foregroundColor(AppTheme.darkAccent)
                     VStack(alignment: .leading, spacing: 3) {
-                        Text("Relay advances current track while locked")
+                        Text("On-device Live Activity sync while locked")
                             .font(.caption.weight(.bold))
                             .foregroundColor(.white)
-                        Text("Switched songs from the car? Tap any tile or open Caraoke to re-anchor.")
+                        Text("Switched songs from the steering wheel? Tap any widget tile or the Lock Screen refresh icon to re-anchor.")
                             .font(.caption2)
-                            .foregroundColor(.white.opacity(0.7))
+                            .foregroundColor(.white.opacity(0.72))
                     }
                 }
             }
@@ -138,20 +165,26 @@ struct HelpView: View {
                         .foregroundColor(Color(hex: 0x1DB954))
                     Button {
                         UIPasteboard.general.string = SpotifyAuth.redirectURI
-                        copiedURI = true
-                        DispatchQueue.main.asyncAfter(deadline: .now() + 2) { copiedURI = false }
+                        Haptics.success()
+                        toast = SonnerToastItem(
+                            icon: "checkmark.circle.fill",
+                            message: "Copied Redirect URI",
+                            tint: Color(hex: 0x1DB954),
+                            undoTitle: nil,
+                            undoAction: nil
+                        )
                     } label: {
                         HStack(spacing: 6) {
-                            Image(systemName: copiedURI ? "checkmark.circle.fill" : "doc.on.doc")
-                            Text(copiedURI ? "Copied!" : "Copy Redirect URI")
+                            Image(systemName: "doc.on.doc")
+                            Text("Copy Redirect URI")
                         }
                         .font(.caption.weight(.bold))
                         .foregroundColor(.black)
                         .padding(.horizontal, 12)
-                        .padding(.vertical, 6)
+                        .padding(.vertical, 7)
                         .background(Capsule().fill(Color(hex: 0x1DB954)))
                     }
-                    .buttonStyle(.plain)
+                    .buttonStyle(TactileButtonStyle(haptic: false))
                 }
             }
 
@@ -175,32 +208,32 @@ struct HelpView: View {
         VStack(alignment: .leading, spacing: 12) {
             switch topic {
             case .quickStart:
-                step("1", "Pick Apple Music or Spotify from the bottom console badge or Settings → Music Sources.")
+                step("1", "Pick Apple Music or Spotify from the bottom player bar or Settings → Music Sources.")
                 step("2", "Turn Live Lyrics ON at the top of Home.")
                 step("3", "Allow Live Activities in iOS Settings → Caraoke → Live Activities.")
             case .carPlay:
                 step("1", "Connect iPhone via wired or wireless CarPlay and open the CarPlay Dashboard.")
                 step("2", "Add Caraoke widgets in iOS Settings → General → CarPlay → Your Car → Widgets.")
-                step("3", "On touchscreen CarPlay, tap the entire lyric/hybrid tile or the player cover to resync. An expired badge appears at the top-trailing corner.")
-                step("4", "If wireless CarPlay audio lags behind lyrics, adjust Bluetooth Sync Offset (±0.25s) on the full lyrics page or Surface Studio.")
+                step("3", "On touchscreen CarPlay, tap any lyric/hybrid tile or the player cover to resync.")
+                step("4", "If wireless CarPlay audio lags behind lyrics, adjust Bluetooth Sync Offset (±0.25s) in Full-Screen Lyrics or Surface Studio.")
             case .lockedPhone:
-                step("1", "iOS suspends background apps ~30s after locking; Caraoke's relay keeps the current song's Lock Screen & Dynamic Island moving.")
-                step("2", "If you skip or pause from the steering wheel while locked, tap a widget tile to trigger resync or reopen Caraoke.")
-                step("3", "For Apple Music, widget self-repair requires opening Caraoke; Spotify widgets can self-repair directly.")
+                step("1", "Turn Live Lyrics ON before locking so Caraoke's on-device sync session keeps Dynamic Island, Lock Screen, and CarPlay moving.")
+                step("2", "If you skip or pause from the steering wheel while locked, tap a widget tile or the Lock Screen refresh icon to resync.")
+                step("3", "For Apple Music, full track resync runs inside Caraoke; Spotify widgets can self-repair directly.")
             case .spotify:
-                step("1", "Open Settings → Music Sources → Spotify (or tap the bottom console source badge) and tap Connect with Spotify.")
+                step("1", "Open Settings → Music Sources → Spotify (or tap the bottom player bar source badge) and tap Connect with Spotify.")
                 step("2", "If you hit the 5-user beta limit (HTTP 403), expand 'Use your own free Client ID' inside Spotify Setup.")
                 step("3", "In developer.spotify.com/dashboard, add Redirect URI: \(SpotifyAuth.redirectURI)")
                 step("4", "Paste your Client ID and tap Save Custom ID & Connect.")
             case .widgets:
                 step("1", "Long-press Home Screen → Edit → Add Widget → search Caraoke (Small, Medium, or Large).")
                 step("2", "Customize Cover vs OLED/Slate/Ivory swatches and Vinyl vs Square art in Surface Studio (Home → Tune ›).")
-                step("3", "You can also add the Caraoke Live Lyrics toggle directly to Control Center.")
+                step("3", "You can also add Caraoke's Resync Lyrics button directly to Control Center.")
             }
         }
         .padding(16)
         .background(RoundedRectangle(cornerRadius: 18, style: .continuous).fill(AppTheme.surface(scheme)))
-        .overlay(RoundedRectangle(cornerRadius: 18, style: .continuous).stroke(AppTheme.border(scheme), lineWidth: 1))
+        .overlay(RoundedRectangle(cornerRadius: 18, style: .continuous).stroke(AppTheme.rim(scheme), lineWidth: 0.75))
     }
 
     private var docsLink: some View {
@@ -213,29 +246,29 @@ struct HelpView: View {
             }
             .foregroundColor(AppTheme.accent(scheme))
             .padding(14)
-            .background(RoundedRectangle(cornerRadius: 14, style: .continuous).fill(AppTheme.surface(scheme)))
-            .overlay(RoundedRectangle(cornerRadius: 14, style: .continuous).stroke(AppTheme.border(scheme), lineWidth: 1))
+            .background(RoundedRectangle(cornerRadius: 16, style: .continuous).fill(AppTheme.surface(scheme)))
+            .overlay(RoundedRectangle(cornerRadius: 16, style: .continuous).stroke(AppTheme.rim(scheme), lineWidth: 0.75))
         }
     }
 
     private func diagramCard<Content: View>(title: String, @ViewBuilder content: () -> Content) -> some View {
         VStack(alignment: .leading, spacing: 10) {
-            Text(title.uppercased())
-                .font(.caption2.weight(.heavy))
+            Text(title)
+                .font(.caption.weight(.bold))
                 .foregroundColor(AppTheme.darkAccent)
             content()
         }
         .padding(14)
         .frame(maxWidth: .infinity, alignment: .leading)
-        .background(RoundedRectangle(cornerRadius: 18, style: .continuous).fill(Color(hex: 0x121214)))
-        .overlay(RoundedRectangle(cornerRadius: 18, style: .continuous).stroke(Color.white.opacity(0.08), lineWidth: 1))
+        .background(RoundedRectangle(cornerRadius: 18, style: .continuous).fill(Color(hex: 0x121215)))
+        .overlay(RoundedRectangle(cornerRadius: 18, style: .continuous).stroke(Color.white.opacity(0.08), lineWidth: 0.5))
     }
 
     private func step(_ num: String, _ text: String) -> some View {
         HStack(alignment: .top, spacing: 10) {
             Text(num)
                 .font(.caption.weight(.bold))
-                .foregroundColor(.black)
+                .foregroundColor(AppTheme.onAccent(scheme))
                 .frame(width: 22, height: 22)
                 .background(Circle().fill(AppTheme.accent(scheme)))
             Text(text)

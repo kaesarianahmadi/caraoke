@@ -72,6 +72,7 @@ enum SharedWidgetStore {
         case hybrid = "CaraokeHybridWidget"
 
         static let lyricSurfaces: Set<Self> = [.home, .lyrics, .hybrid]
+        static let carPlayLyricSurfaces: Set<Self> = [.lyrics, .hybrid]
     }
     private static let group = "group.app.caraoke.ios"
     private static let fileQueue = DispatchQueue(label: "app.caraoke.widget-files", qos: .userInitiated)
@@ -95,6 +96,27 @@ enum SharedWidgetStore {
         for kind in kinds {
             reloadLog.notice("reloadTimeline kind=\(kind.rawValue, privacy: .public) reason=\(reason, privacy: .public)")
             WidgetCenter.shared.reloadTimelines(ofKind: kind.rawValue)
+        }
+        if !kinds.isDisjoint(with: Kind.carPlayLyricSurfaces), reason != "settings-changed" {
+            let nowMs = Int(Date().timeIntervalSince1970 * 1000)
+            fileQueue.async {
+                access(fallback: ()) { files in
+                    try files.updateTelemetry { WidgetReloadPolicy.noteReloadRequested(&$0, nowMs: nowMs) }
+                }
+            }
+        }
+    }
+
+    static func readDisplayDensity() async -> WidgetDisplayDensity {
+        let nowMs = Int(Date().timeIntervalSince1970 * 1000)
+        let telemetry = await onFileQueue(fallback: .empty) { try $0.readTelemetry() }
+        return WidgetReloadPolicy.density(for: telemetry, nowMs: nowMs)
+    }
+
+    static func recordTimelineRendered() async {
+        let nowMs = Int(Date().timeIntervalSince1970 * 1000)
+        await onFileQueue(fallback: ()) { files in
+            try files.updateTelemetry { WidgetReloadPolicy.noteTimelineRendered(&$0, nowMs: nowMs) }
         }
     }
 
@@ -145,6 +167,35 @@ enum SharedWidgetStore {
                 if let reloadReason { requestReload(reason: reloadReason) }
             }
         }
+    }
+
+    // MARK: - On-device Live Refresh Session (RefreshLyricsIntent)
+
+    /// Generates and persists a fresh non-zero session token, superseding any
+    /// previous `RefreshLyricsIntent` chain cleanly.
+    static func beginRefreshSession() async -> Int {
+        let token = Int.random(in: 1...Int.max)
+        await onFileQueue(fallback: ()) { files in
+            try files.writeRefreshState(LiveRefreshState(sessionToken: token))
+        }
+        return token
+    }
+
+    /// Invalidates any active `RefreshLyricsIntent` chain (`sessionToken = 0`).
+    static func endRefreshSession() async {
+        await onFileQueue(fallback: ()) { files in
+            try files.writeRefreshState(.inactive)
+        }
+    }
+
+    static func readRefreshState() async -> LiveRefreshState {
+        await onFileQueue(fallback: .inactive) { try $0.readRefreshState() }
+    }
+
+    static func isRefreshSessionActive(token: Int) async -> Bool {
+        guard token != 0 else { return false }
+        let state = await readRefreshState()
+        return state.sessionToken == token
     }
 
     private static func onFileQueue<T: Sendable>(fallback: T, _ operation: @escaping @Sendable (WidgetStateFiles) throws -> T) async -> T {

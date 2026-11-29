@@ -26,6 +26,16 @@ struct LyricTrack: Equatable, Sendable {
 
     var durationMs: Int { lines.last?.startMs ?? 0 }
 
+    /// Short timed phrases (≤ 4 words) for compact surfaces (Live Activity,
+    /// Dynamic Island, CarPlay & Home widgets). Uses true provider word
+    /// timestamps whenever available; otherwise cleanly segments full lines.
+    var compactDisplayLines: [LyricLine] {
+        if hasWordTiming || compactPhrases != lines {
+            return compactPhrases
+        }
+        return LyricSegmenter.segmentTimedLines(lines, maxWords: 4)
+    }
+
     /// Index of the line current at `positionMs`, or nil before the first line
     /// or when the track is empty.
     func lineIndex(at positionMs: Int) -> Int? {

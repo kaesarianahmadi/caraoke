@@ -60,7 +60,13 @@ enum LyricSegmenter {
                 continue
             }
             let nextStart = index + 1 < lines.count ? lines[index + 1].startMs : line.startMs + 4000
-            let span = max(1, nextStart - line.startMs)
+            let boundedEnd: Int
+            if let endMs = line.endMs, endMs > line.startMs {
+                boundedEnd = min(nextStart, endMs)
+            } else {
+                boundedEnd = nextStart
+            }
+            let span = max(1, boundedEnd - line.startMs)
             let chunkCount = (words.count + limit - 1) / limit
             for chunkIndex in 0..<chunkCount {
                 let startWord = chunkIndex * limit
@@ -69,7 +75,14 @@ enum LyricSegmenter {
                 let offset = (span * startWord) / words.count
                 let candidateMs = line.startMs + offset
                 let timeMs = out.last.map { max($0.startMs + 1, candidateMs) } ?? candidateMs
-                out.append(LyricLine(startMs: timeMs, text: text, translation: line.translation))
+                let chunkEnd: Int?
+                if chunkIndex == chunkCount - 1 {
+                    chunkEnd = line.endMs.map { max(timeMs + 1, $0) }
+                } else {
+                    let nextOffset = (span * endWord) / words.count
+                    chunkEnd = max(timeMs + 1, line.startMs + nextOffset)
+                }
+                out.append(LyricLine(startMs: timeMs, text: text, translation: line.translation, endMs: chunkEnd))
             }
         }
         return out
