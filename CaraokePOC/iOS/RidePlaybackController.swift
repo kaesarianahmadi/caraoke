@@ -66,8 +66,8 @@ final class RidePlaybackController: ObservableObject {
     private var pendingWidgetReloadTask: Task<Void, Never>?
     private var pendingReloadKinds: Set<SharedWidgetStore.Kind> = []
     private var lastWidgetReloadDate: Date = .distantPast
-    private let minWidgetReloadInterval: TimeInterval = 2.0
-    private let widgetReloadDebounce: TimeInterval = 0.8
+    private let minWidgetReloadInterval: TimeInterval = 1.0
+    private let widgetReloadDebounce: TimeInterval = 0.2
     private var lastReloadedTrackStartMs = 0
 
     private struct Bake {
@@ -81,7 +81,7 @@ final class RidePlaybackController: ObservableObject {
     private var selfHealFiredStatic = false
     private var selfHealFiredDivergence = false
     private var lastWidgetBoldText: Bool?
-    private var compactLineIndex: Int? = nil
+    private var lastSpotifyRefreshTick: Date = .distantPast
     private var resyncGeneration: UInt64 = 0
     private var playbackGeneration: UInt64 = 0
 
@@ -175,12 +175,33 @@ final class RidePlaybackController: ObservableObject {
         render(engine.positionSubject.value)
     }
 
-    func tickForRefreshIntent() {
+    func ensureRunning() {
         guard isRunning else { return }
+        audioKeeper.start()
+    }
+
+    /// Drives one on-device refresh pulse from `RefreshLyricsIntent` and returns
+    /// the exact delay until the next lyric/word-timed boundary in memory.
+    func tickForRefreshIntent() -> TimeInterval? {
+        guard isRunning else { return nil }
+        audioKeeper.start()
         if coordinator.pin != .spotify {
             apple.refresh()
         }
+        // Rescue stalled Spotify polls when the OS suspended background tasks
+        // between intent wakes.
+        if FeatureFlags.spotifyEnabled,
+           coordinator.pin != .appleMusic,
+           spotifyAuth.isConnected {
+            let now = Date()
+            let anchorAge = engine.anchor.map { now.timeIntervalSince($0.capturedAt) } ?? .infinity
+            if anchorAge >= 3.5, now.timeIntervalSince(lastSpotifyRefreshTick) >= 3.0 {
+                lastSpotifyRefreshTick = now
+                Task { [weak self] in _ = await self?.spotify.pollOnce() }
+            }
+        }
         engine.tick()
+        return engine.nextBoundaryDelaySeconds()
     }
 
     func refreshAppearanceSettings() {
@@ -361,7 +382,6 @@ final class RidePlaybackController: ObservableObject {
         if artworkColorHex != nil { artworkColorHex = nil }
         if currentLine != "" { currentLine = "" }
         if currentLineIndex != nil { currentLineIndex = nil }
-        compactLineIndex = nil
         if currentTranslation != nil { currentTranslation = nil }
         if !previousLines.isEmpty { previousLines = [] }
         if nextLine != nil { nextLine = nil }
@@ -425,7 +445,6 @@ final class RidePlaybackController: ObservableObject {
         guard let position else { return }
         let line = position.currentLine ?? ""
         if currentLine != line { currentLine = line }
-        compactLineIndex = position.lineIndex
         let fullIndex = lastTrack?.lineIndex(at: position.positionMs) ?? position.lineIndex
         if currentLineIndex != fullIndex { currentLineIndex = fullIndex }
         if currentTranslation != position.currentTranslation { currentTranslation = position.currentTranslation }
@@ -497,7 +516,9 @@ final class RidePlaybackController: ObservableObject {
                 - anchor.positionMs - engine.lyricOffsetMs
         }
 
-        var widgetLines = lastTrack?.compactDisplayLines.map {
+        // Widgets receive full lines so an entire song fits inside WidgetKit's
+        // 80-entry timeline cap and 4×4 / 2×4 widgets display complete natural lines.
+        var widgetLines = lastTrack?.lines.map {
             SharedLyricLine(timeMs: $0.startMs, text: $0.text, translation: $0.translation)
         } ?? []
         let spanMs = snapshot.durationMs ?? 0
@@ -508,7 +529,7 @@ final class RidePlaybackController: ObservableObject {
         if let chained = chainedTrack, let queued = chainedNext,
            spanMs > 0, queued.durationMs > 0,
            let lastLine = widgetLines.last, lastLine.timeMs < spanMs {
-            widgetLines += chained.compactDisplayLines.map {
+            widgetLines += chained.lines.map {
                 SharedLyricLine(timeMs: spanMs + $0.startMs, text: $0.text, translation: $0.translation)
             }
             nextStartMs = spanMs
@@ -638,7 +659,7 @@ final class RidePlaybackController: ObservableObject {
         let bake = reloadedBake
         if !bake.staticWhilePlaying { selfHealFiredStatic = false }
         let shownLine = bake.stamps.last(where: { $0.dateMs <= nowMs })?.lineIndex ?? -1
-        let diverged = abs((compactLineIndex ?? -1) - shownLine) > 1
+        let diverged = abs((currentLineIndex ?? -1) - shownLine) > 1
         if !diverged { selfHealFiredDivergence = false }
 
         let cause: String
@@ -651,7 +672,7 @@ final class RidePlaybackController: ObservableObject {
             cause = "static entry while playing"
         } else if diverged, !selfHealFiredDivergence {
             selfHealFiredDivergence = true
-            cause = "line divergence app \(compactLineIndex ?? -1) vs tile \(shownLine)"
+            cause = "line divergence app \(currentLineIndex ?? -1) vs tile \(shownLine)"
         } else {
             return
         }

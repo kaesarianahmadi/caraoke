@@ -24,13 +24,10 @@ enum LiveRefreshSchedule {
     /// Duration of one `RefreshLyricsIntent` `ContinuousClock` window before
     /// chaining to the next hop (~25 s stays safely under the ~30 s AppIntent cap).
     static let windowSeconds: Double = 25.0
-    static let minSleepSeconds: Double = 0.35
-    static let maxPlayingSleepSeconds: Double = 10.0
-    static let pausedPollSeconds: Double = 8.0
+    static let minSleepSeconds: Double = 0.25
+    static let maxPlayingSleepSeconds: Double = 5.0
+    static let pausedPollSeconds: Double = 6.0
     static let idlePollSeconds: Double = 5.0
-    /// Minimum spacing between lyric-boundary CarPlay widget reloads so
-    /// CarPlay tiles advance smoothly every 3.5–10 s without Build 90's 1 Hz storm.
-    static let minCarPlayWidgetIntervalSeconds: Double = 3.5
 
     /// Seconds until the next lyric boundary (or bounded poll interval).
     /// `payload.trackStartEpochMs` already incorporates `lyricOffsetMs`, so
@@ -42,17 +39,18 @@ enum LiveRefreshSchedule {
         guard !payload.lines.isEmpty else { return 2.0 }
 
         let posMs = WidgetTimelineBuilder.positionMs(for: payload, now: now)
-        if let next = payload.lines.first(where: { $0.timeMs > posMs + 80 }) {
+        if let next = payload.lines.first(where: { $0.timeMs > posMs + 50 }) {
             let delta = Double(next.timeMs - posMs) / 1000.0
             return max(minSleepSeconds, min(delta, maxPlayingSleepSeconds))
         }
         return 3.0
     }
 
-    /// Decides whether the current boundary should emit a CarPlay/Home widget reload.
-    /// Track or play-state flips reload all surfaces immediately; lyric line changes
-    /// reload ONLY CarPlay lyric tiles (`CaraokeLyricsWidget` + `CaraokeHybridWidget`)
-    /// at bounded cadence (Home widgets walk their own baked timelines cleanly).
+    /// Decides whether the current refresh pulse should trigger a widget reload.
+    /// Widgets receive complete full-line timelines (≤ 80 entries) that advance
+    /// natively inside WidgetKit, so only track changes or play/pause flips
+    /// need a reload — never mid-song per-line storms that trigger `chronod`
+    /// throttling.
     static func widgetReloadDecision(previousTrackKey: String,
                                      previousLine: String,
                                      previousPlaying: Bool,
@@ -62,9 +60,6 @@ enum LiveRefreshSchedule {
                                      elapsedSinceLastReload: TimeInterval) -> (reload: Bool, allSurfaces: Bool) {
         if currentTrackKey != previousTrackKey || currentPlaying != previousPlaying {
             return (true, true)
-        }
-        if currentLine != previousLine, elapsedSinceLastReload >= minCarPlayWidgetIntervalSeconds {
-            return (true, false)
         }
         return (false, false)
     }

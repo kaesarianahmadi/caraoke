@@ -13,7 +13,7 @@ final class CaraokeActivityController {
     /// Rapid line changes are coalesced (never dropped) to one update per
     /// this interval; the newest line always lands, at worst this late.
     /// Track changes and play/pause flips always send immediately.
-    static let minLineUpdateInterval: TimeInterval = 0.6
+    static let minLineUpdateInterval: TimeInterval = 0.25
 
     private static let log = Logger(subsystem: "com.caraoke.poc", category: "activity")
 

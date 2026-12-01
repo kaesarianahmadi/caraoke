@@ -91,11 +91,16 @@ struct RefreshLyricsIntent: LiveActivityIntent {
                 lastWidgetReloadAt = Date()
             }
 
-            let payload = await SharedWidgetStore.read()
-            let delay = LiveRefreshSchedule.nextWakeDelay(
-                payload: payload,
-                now: Date()
-            )
+            let delay: TimeInterval
+            if let liveDelay = pulse.nextBoundaryDelay {
+                delay = liveDelay
+            } else {
+                let payload = await SharedWidgetStore.read()
+                delay = LiveRefreshSchedule.nextWakeDelay(
+                    payload: payload,
+                    now: Date()
+                )
+            }
             let wakeAt = min(deadline, clock.now.advanced(by: .seconds(delay)))
             if wakeAt <= clock.now { break }
             do {

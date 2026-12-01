@@ -1518,7 +1518,7 @@ final class TestRunner {
             checkEqual("enhancedLRCCompactTimestamps", track?.compactDisplayLines.map(\.startMs), [
                 5000, 7000, 10000,
             ])
-            // Standard line-timed track segments into <=4-word compactDisplayLines
+            // Standard line-timed track preserves full lines without fake linear chunking
             let standard = """
             [00:01.00]Written by: Someone
             [00:04.00]We were driving down the midnight highway together
@@ -1530,7 +1530,13 @@ final class TestRunner {
                 "We were driving down the midnight highway together",
                 "Short line",
             ])
-            check("standardLRCCompactSegmented", (stdTrack?.compactDisplayLines.count ?? 0) >= 3)
+            checkEqual("standardLRCCompactNotFakeSplit", stdTrack?.compactDisplayLines, stdTrack?.lines)
+
+            // Enhanced LRC syllable-timed tags merge syllables cleanly without inserting stray spaces
+            let syllableLRC = "[00:01.00]<00:01.00>hel<00:01.20>lo <00:01.50>wor<00:01.70>ld <00:02.00>I <00:02.20>'m <00:02.40>here<00:02.60>!"
+            let sylTrack = LRCParser.parseTrack(syllableLRC, maxWords: 4)
+            check("syllableLRCHasWordTiming", sylTrack?.hasWordTiming == true)
+            checkEqual("syllableLRCNoBrokenSpaces", sylTrack?.compactDisplayLines.map(\.text), ["hello world I'm here!"])
             // Credit filter never empties a track if all lines match credit patterns
             let allCredits = ["Producer: A", "Written by: B"]
             checkEqual("creditFilterNeverEmpties", LRCParser.filterCredits(allCredits, text: { $0 }), allCredits)
@@ -1568,19 +1574,19 @@ final class TestRunner {
             )
             check("refreshTrackFlipReloadsAll", trackFlip.reload && trackFlip.allSurfaces)
 
-            let lineTooSoon = LiveRefreshSchedule.widgetReloadDecision(
-                previousTrackKey: "A|B", previousLine: "L1", previousPlaying: true,
-                currentTrackKey: "A|B", currentLine: "L2", currentPlaying: true,
-                elapsedSinceLastReload: 1.5
-            )
-            check("refreshLineThrottledUnderSpacing", !lineTooSoon.reload)
-
-            let lineReady = LiveRefreshSchedule.widgetReloadDecision(
+            let lineUnchangedTrack = LiveRefreshSchedule.widgetReloadDecision(
                 previousTrackKey: "A|B", previousLine: "L1", previousPlaying: true,
                 currentTrackKey: "A|B", currentLine: "L2", currentPlaying: true,
                 elapsedSinceLastReload: 4.0
             )
-            check("refreshLineReloadsCarPlayOnly", lineReady.reload && !lineReady.allSurfaces)
+            check("refreshSameTrackLineDoesNotReloadWidgets", !lineUnchangedTrack.reload)
+
+            let playStateFlip = LiveRefreshSchedule.widgetReloadDecision(
+                previousTrackKey: "A|B", previousLine: "L1", previousPlaying: true,
+                currentTrackKey: "A|B", currentLine: "L1", currentPlaying: false,
+                elapsedSinceLastReload: 0.5
+            )
+            check("refreshPlayFlipReloadsAll", playStateFlip.reload && playStateFlip.allSurfaces)
 
             let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
             defer { try? FileManager.default.removeItem(at: dir) }
@@ -1625,15 +1631,33 @@ final class TestRunner {
             checkEqual("krcCompactStarts", parsed?.compactDisplayLines.map(\.startMs), [5000, 7200, 12000])
             checkEqual("krcCompactEndMs", parsed?.compactDisplayLines.first?.endMs, 7200)
 
-            // KugouLyricsProvider mock search (duration=0 exact match) + download + cache hit
+            // KRC [offset:] + contractions, punctuation, syllables, multi-word tokens, and CJK spacing
+            let krcEdge = """
+            [offset:500]
+            [5000,3000]<0,300,0>I <300,300,0>'m <600,400,0>ber<1000,400,0>sa<1400,400,0>ma <1800,300,0>, <2100,400,0>(<2100,400,0>yeah<2500,200,0>)
+            [9000,2000]<0,500,0>in the <500,500,0>night
+            """
+            let edgeParsed = KRCParser.parseDecoded(krcEdge)
+            checkEqual("krcOffsetShiftsLineStart", edgeParsed?.lines.first?.startMs, 4500)
+            checkEqual("krcNoBrokenSpacesOrContractions", edgeParsed?.lines.map(\.text), ["I'm bersama, (yeah)", "in the night"])
+            checkEqual("krcMultiWordTokenSplit", edgeParsed?.compactDisplayLines.last?.text, "in the night")
+
+            let krcCJK = "[1000,2000]<0,500,0>你<500,500,0>好<1000,500,0>世<1500,500,0>界"
+            let cjkParsed = KRCParser.parseDecoded(krcCJK)
+            check("krcCJKHasWordTiming", cjkParsed?.hasWordTiming == true)
+            checkEqual("krcCJKNoArtificialSpaces", cjkParsed?.lines.first?.text, "你好世界")
+
+            // KugouLyricsProvider mock search (strict ±3s duration match) + download + cache hit
             MockURLProtocol.reset()
-            let searchBody = Data("{\"candidates\":[{\"id\":\"99\",\"accesskey\":\"ABC\",\"song\":\"Song\",\"singer\":\"Artist\",\"duration\":0,\"score\":60}]}".utf8)
+            let searchBody = Data("{\"candidates\":[{\"id\":\"88\",\"accesskey\":\"BAD\",\"song\":\"Song\",\"singer\":\"Artist\",\"duration\":0,\"score\":99},{\"id\":\"99\",\"accesskey\":\"ABC\",\"song\":\"Song\",\"singer\":\"Artist\",\"duration\":201500,\"score\":60}]}".utf8)
             let downloadBody = Data("{\"content\":\"\(krcB64)\"}".utf8)
+            var downloadedQuery = ""
             MockURLProtocol.handler = { request in
                 let path = request.url?.path ?? ""
                 if path.contains("/search") {
                     return (MockURLProtocol.httpResponse(200), searchBody)
                 }
+                downloadedQuery = request.url?.query ?? ""
                 return (MockURLProtocol.httpResponse(200), downloadBody)
             }
             let kugouCache = LyricsDiskCache(directory: FileManager.default.temporaryDirectory
@@ -1641,6 +1665,7 @@ final class TestRunner {
             let kugou = KugouLyricsProvider(session: MockURLProtocol.makeSession(), cache: kugouCache)
             let kSig = TrackSignature(title: "Song", artist: "Artist", album: nil, durationMs: 200_000)
             let kr1 = awaitLyrics { try await kugou.lyrics(for: kSig) }
+            check("kugouRejectsZeroDurationWhenKnown", downloadedQuery.contains("id=99"))
             check("kugouFetchWordTimed", kr1.value?.hasWordTiming == true && kr1.value?.lines.count == 2)
             check("kugouFetchTwoRequests", MockURLProtocol.requestCount == 2)
             let kr2 = awaitLyrics { try await kugou.lyrics(for: kSig) }
@@ -1696,40 +1721,21 @@ final class TestRunner {
             checkEqual("syncKeepsCurrentOnShortGap", tightSync.currentLine, "Tight line")
         }
 
-        // MARK: WidgetReloadPolicy telemetry + SharedWidgetSettings.vinylMotion
+        // MARK: SyncEngine.nextBoundaryDelaySeconds + SharedWidgetSettings.vinylMotion
         do {
-            var telemetry = WidgetRenderTelemetry.empty
-            // Never triggers before any widget has ever rendered
-            for i in 1...5 {
-                WidgetReloadPolicy.noteReloadRequested(&telemetry, nowMs: i * 1_000)
-            }
-            checkEqual("reloadPolicyIdleBeforeFirstRender", WidgetReloadPolicy.density(for: telemetry, nowMs: 6_000), .focused)
-
-            // First render arms detection
-            WidgetReloadPolicy.noteTimelineRendered(&telemetry, nowMs: 10_000)
-            checkEqual("reloadPolicyRenderCountOne", telemetry.renderCount, 1)
-            WidgetReloadPolicy.noteReloadRequested(&telemetry, nowMs: 12_000)
-            WidgetReloadPolicy.noteReloadRequested(&telemetry, nowMs: 14_000)
-            checkEqual("reloadPolicyStillFocusedAtTwoDrops", WidgetReloadPolicy.density(for: telemetry, nowMs: 15_000), .focused)
-            WidgetReloadPolicy.noteReloadRequested(&telemetry, nowMs: 16_000)
-            checkEqual("reloadPolicySwitchesToVerseAtThreeDrops", WidgetReloadPolicy.density(for: telemetry, nowMs: 17_000), .verse)
-            checkEqual("reloadPolicyCooldownExpiresAfter120s", WidgetReloadPolicy.density(for: telemetry, nowMs: 16_000 + WidgetReloadPolicy.verseCooldownMs + 1), .focused)
-
-            // A real render immediately restores .focused
-            WidgetReloadPolicy.noteTimelineRendered(&telemetry, nowMs: 20_000)
-            checkEqual("reloadPolicyRestoresFocusedOnRender", WidgetReloadPolicy.density(for: telemetry, nowMs: 21_000), .focused)
-
-            // WidgetStateFiles telemetry.json persistence
-            let dir = FileManager.default.temporaryDirectory.appendingPathComponent("telemetry-\(UUID().uuidString)")
-            defer { try? FileManager.default.removeItem(at: dir) }
-            let files = WidgetStateFiles(directory: dir)
-            do {
-                checkEqual("telemetryFileDefaultEmpty", try files.readTelemetry(), .empty)
-                try files.updateTelemetry { WidgetReloadPolicy.noteTimelineRendered(&$0, nowMs: 50_000) }
-                checkEqual("telemetryFileRoundTrip", try files.readTelemetry().renderCount, 1)
-            } catch {
-                check("telemetryFileRoundTrip: \(error)", false)
-            }
+            let now = Date(timeIntervalSince1970: 1_000)
+            let engine = SyncEngine(now: { now })
+            engine.setLyrics([
+                LRCLine(timeMs: 1_000, text: "A"),
+                LRCLine(timeMs: 3_500, text: "B"),
+            ])
+            engine.apply(NowPlayingState(
+                title: "Song", artist: "Artist", album: nil,
+                durationMs: 60_000, positionMs: 2_000,
+                isPlaying: true, source: .appleMusic, capturedAt: now
+            ))
+            let nextDelay = engine.nextBoundaryDelaySeconds()
+            check("syncEngineNextBoundaryDelayExact", nextDelay.map { abs($0 - 1.5) < 0.01 } == true)
 
             // SharedWidgetSettings preserves legacy JSON missing vinylMotion & round-trips new modes
             let legacyJSON = Data("{\"theme\":\"pitchBlack\",\"coverStyle\":\"vinyl\",\"boldText\":false,\"debugStamp\":false,\"lyricOffsetMs\":250}".utf8)

@@ -95,9 +95,9 @@ enum LRCParser {
             let rawText = rest.trimmingCharacters(in: .whitespaces)
             let cleaned = stripInlineTags(rawText)
             guard !cleaned.isEmpty, !times.isEmpty else { continue }
-            let inlineWords = parseInlineWords(rawText)
+            let inlineTokens = parseInlineWordTokens(rawText)
             for time in times {
-                rows.append(ParsedRow(timeMs: time, fullText: cleaned, words: inlineWords))
+                rows.append(ParsedRow(timeMs: time, fullText: cleaned, words: inlineTokens))
             }
         }
         guard !rows.isEmpty else { return nil }
@@ -122,23 +122,31 @@ enum LRCParser {
             let fullStart = fullLines.last.map { max($0.startMs + 1, row.timeMs) } ?? row.timeMs
             fullLines.append(LyricLine(startMs: fullStart, text: row.fullText))
 
-            if row.words.count >= 2 {
+            let rawTimedTokens: [(startMs: Int, endMs: Int, text: String)] = row.words.enumerated().map { idx, tok in
+                let nextMs = idx + 1 < row.words.count ? row.words[idx + 1].timeMs : tok.timeMs + 250
+                return (tok.timeMs, max(tok.timeMs + 1, nextMs), tok.text)
+            }
+            let assembled = KRCParser.assembleTimedWords(from: rawTimedTokens)
+            let chunkLimit = assembled.isCJK ? limit * 2 : limit
+
+            if assembled.words.count >= 2 {
                 hasWordTiming = true
-                var chunkWords: [String] = []
-                var chunkStart = row.words[0].timeMs
-                for word in row.words {
-                    if chunkWords.count == limit {
-                        let start = compact.last.map { max($0.startMs + 1, chunkStart) } ?? chunkStart
-                        compact.append(LyricLine(startMs: start, text: chunkWords.joined(separator: " ")))
+                var chunkWords: [KRCParser.TimedWord] = []
+                for word in assembled.words {
+                    if chunkWords.count == chunkLimit {
+                        if let first = chunkWords.first {
+                            let start = compact.last.map { max($0.startMs + 1, first.startMs) } ?? first.startMs
+                            let text = KRCParser.joinWords(chunkWords.map(\.text), isCJK: assembled.isCJK)
+                            compact.append(LyricLine(startMs: start, text: text))
+                        }
                         chunkWords.removeAll(keepingCapacity: true)
-                        chunkStart = word.timeMs
                     }
-                    if chunkWords.isEmpty { chunkStart = word.timeMs }
-                    chunkWords.append(word.text)
+                    chunkWords.append(word)
                 }
-                if !chunkWords.isEmpty {
-                    let start = compact.last.map { max($0.startMs + 1, chunkStart) } ?? chunkStart
-                    compact.append(LyricLine(startMs: start, text: chunkWords.joined(separator: " ")))
+                if !chunkWords.isEmpty, let first = chunkWords.first {
+                    let start = compact.last.map { max($0.startMs + 1, first.startMs) } ?? first.startMs
+                    let text = KRCParser.joinWords(chunkWords.map(\.text), isCJK: assembled.isCJK)
+                    compact.append(LyricLine(startMs: start, text: text))
                 }
             } else {
                 let start = compact.last.map { max($0.startMs + 1, fullStart) } ?? fullStart
@@ -146,8 +154,11 @@ enum LRCParser {
             }
         }
         guard !fullLines.isEmpty else { return nil }
-        let phrases = hasWordTiming ? compact : LyricSegmenter.segmentTimedLines(fullLines, maxWords: limit)
-        return LyricTrack(lines: fullLines, compactPhrases: phrases, hasWordTiming: hasWordTiming)
+        return LyricTrack(
+            lines: fullLines,
+            compactPhrases: hasWordTiming ? compact : fullLines,
+            hasWordTiming: hasWordTiming
+        )
     }
 
     /// Removes credit / metadata lines (e.g. `Producer:`, `Written by:`, `作词:`)
@@ -174,8 +185,9 @@ enum LRCParser {
         return false
     }
 
-    /// Parses `<mm:ss.xx>word` runs from Enhanced LRC lines.
-    private static func parseInlineWords(_ raw: String) -> [(timeMs: Int, text: String)] {
+    /// Parses `<mm:ss.xx>token` runs from Enhanced LRC lines preserving raw whitespace
+    /// so syllable-timed tags reassemble into natural words without inserting spaces.
+    private static func parseInlineWordTokens(_ raw: String) -> [(timeMs: Int, text: String)] {
         guard raw.contains("<"), raw.contains(">") else { return [] }
         var result: [(Int, String)] = []
         var cursor = raw.startIndex
@@ -186,14 +198,15 @@ enum LRCParser {
             let afterClose = raw.index(after: close)
             let nextOpen = raw[afterClose...].firstIndex(of: "<") ?? raw.endIndex
             if let ms = timestampMs(tag) {
-                let wordText = raw[afterClose..<nextOpen].trimmingCharacters(in: .whitespacesAndNewlines)
-                if !wordText.isEmpty {
-                    result.append((ms, wordText))
+                let tokenText = String(raw[afterClose..<nextOpen])
+                if !tokenText.isEmpty {
+                    result.append((ms, tokenText))
                 }
             }
             cursor = nextOpen
         }
-        guard result.count >= 2,
+        let nonBlank = result.filter { !$0.1.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
+        guard nonBlank.count >= 2,
               zip(result, result.dropFirst()).allSatisfy({ $0.0 <= $1.0 }) else { return [] }
         return result
     }

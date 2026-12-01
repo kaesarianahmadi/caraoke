@@ -272,7 +272,7 @@ final class YouTubeMusicLyricsProvider: LyricsRepository {
 
         return LyricTrack(
             lines: cleanLines,
-            compactPhrases: LyricSegmenter.segmentTimedLines(cleanLines, maxWords: 4),
+            compactPhrases: cleanLines,
             hasWordTiming: false
         )
     }

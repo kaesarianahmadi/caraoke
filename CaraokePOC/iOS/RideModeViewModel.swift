@@ -379,9 +379,13 @@ final class RideModeViewModel: ObservableObject {
 
     func ensureActivity() {
         guard isOn else { return }
-        if !Self.useSimulatedPlayback, !playbackStarted {
-            startRealPlayback()
-            playbackStarted = true
+        if !Self.useSimulatedPlayback {
+            if !playbackStarted {
+                startRealPlayback()
+                playbackStarted = true
+            } else {
+                realPlayback.ensureRunning()
+            }
         }
         seedFromSharedPayload()
         guard !activity.isActive else { return }
@@ -393,18 +397,23 @@ final class RideModeViewModel: ObservableObject {
         let trackKey: String
         let currentLine: String
         let isPlaying: Bool
+        let nextBoundaryDelay: TimeInterval?
     }
 
     func pulseFromRefreshIntent() -> RefreshPulse {
         guard isOn else {
-            return RefreshPulse(isOn: false, trackKey: "", currentLine: "", isPlaying: false)
+            return RefreshPulse(isOn: false, trackKey: "", currentLine: "", isPlaying: false, nextBoundaryDelay: nil)
         }
         ensureActivity()
-        if !Self.useSimulatedPlayback {
-            realPlayback.tickForRefreshIntent()
-        }
+        let nextDelay = Self.useSimulatedPlayback ? nil : realPlayback.tickForRefreshIntent()
         let key = trackTitle.isEmpty ? "" : "\(trackTitle)|\(trackArtist)"
-        return RefreshPulse(isOn: isOn, trackKey: key, currentLine: currentLine, isPlaying: isPlaybackActive)
+        return RefreshPulse(
+            isOn: isOn,
+            trackKey: key,
+            currentLine: currentLine,
+            isPlaying: isPlaybackActive,
+            nextBoundaryDelay: nextDelay
+        )
     }
 
     func resyncIfRunning() async {

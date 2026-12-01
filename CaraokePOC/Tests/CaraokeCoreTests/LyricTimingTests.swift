@@ -311,25 +311,18 @@ final class LyricTimingTests: XCTestCase {
         XCTAssertEqual(gap.nextLine, "Second")
     }
 
-    func testWidgetReloadPolicyAndVinylMotionSettings() throws {
-        var telemetry = WidgetRenderTelemetry.empty
-        WidgetReloadPolicy.noteReloadRequested(&telemetry, nowMs: 1_000)
-        WidgetReloadPolicy.noteReloadRequested(&telemetry, nowMs: 2_000)
-        WidgetReloadPolicy.noteReloadRequested(&telemetry, nowMs: 3_000)
-        XCTAssertEqual(WidgetReloadPolicy.density(for: telemetry, nowMs: 4_000), .focused)
-
-        WidgetReloadPolicy.noteTimelineRendered(&telemetry, nowMs: 10_000)
-        WidgetReloadPolicy.noteReloadRequested(&telemetry, nowMs: 12_000)
-        WidgetReloadPolicy.noteReloadRequested(&telemetry, nowMs: 14_000)
-        WidgetReloadPolicy.noteReloadRequested(&telemetry, nowMs: 16_000)
-        XCTAssertEqual(WidgetReloadPolicy.density(for: telemetry, nowMs: 17_000), .verse)
-
-        WidgetReloadPolicy.noteTimelineRendered(&telemetry, nowMs: 20_000)
-        XCTAssertEqual(WidgetReloadPolicy.density(for: telemetry, nowMs: 21_000), .focused)
+    func testKRCParserOffsetAndSpacingEdgeCases() {
+        let sample = """
+        [offset:500]
+        [5000,3000]<0,300,0>I <300,300,0>'m <600,400,0>ber<1000,400,0>sa<1400,400,0>ma <1800,300,0>, <2100,400,0>(<2100,400,0>yeah<2500,200,0>)
+        """
+        let parsed = KRCParser.parseDecoded(sample)
+        XCTAssertEqual(parsed?.lines.first?.startMs, 4500)
+        XCTAssertEqual(parsed?.lines.first?.text, "I'm bersama, (yeah)")
 
         let legacy = Data("{\"theme\":\"pitchBlack\",\"coverStyle\":\"vinyl\",\"boldText\":true,\"debugStamp\":false,\"lyricOffsetMs\":0}".utf8)
-        let decoded = try JSONDecoder().decode(SharedWidgetSettings.self, from: legacy)
-        XCTAssertEqual(decoded.vinylMotion, "static")
+        let decoded = try? JSONDecoder().decode(SharedWidgetSettings.self, from: legacy)
+        XCTAssertEqual(decoded?.vinylMotion, "static")
     }
 
 }

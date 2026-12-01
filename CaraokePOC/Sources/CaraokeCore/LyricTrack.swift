@@ -27,13 +27,10 @@ struct LyricTrack: Equatable, Sendable {
     var durationMs: Int { lines.last?.startMs ?? 0 }
 
     /// Short timed phrases (≤ 4 words) for compact surfaces (Live Activity,
-    /// Dynamic Island, CarPlay & Home widgets). Uses true provider word
-    /// timestamps whenever available; otherwise cleanly segments full lines.
+    /// Dynamic Island) ONLY when true provider word timestamps exist.
+    /// Line-synced tracks stay untouched — never fabricated with linear splits.
     var compactDisplayLines: [LyricLine] {
-        if hasWordTiming || compactPhrases != lines {
-            return compactPhrases
-        }
-        return LyricSegmenter.segmentTimedLines(lines, maxWords: 4)
+        hasWordTiming ? compactPhrases : lines
     }
 
     /// Index of the line current at `positionMs`, or nil before the first line

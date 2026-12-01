@@ -80,7 +80,7 @@ enum WidgetResync {
                 status = .loading
             }
             let cover = await artwork
-            let displayLines = track?.compactDisplayLines ?? []
+            let displayLines = track?.lines ?? []
             payload = SharedWidgetPayload(
                 title: playing.title, artist: playing.artist, album: playing.album, currentLine: "",
                 isPlaying: playing.isPlaying, progress: 0, status: status.rawValue,

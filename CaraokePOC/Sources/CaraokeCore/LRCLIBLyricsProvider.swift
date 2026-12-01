@@ -52,7 +52,7 @@ final class LRCLIBLyricsProvider: LyricsRepository {
 
     func lyrics(for track: TrackSignature) async throws -> LyricTrack? {
         let signature = TrackMatcher.signature(title: track.title, artist: track.artist, durationMs: track.durationMs)
-        let key = "timed-v3|" + signature
+        let key = "timed-v4|" + signature
 
         if let entry = cache.retrieve(for: key), cache.isFresh(entry, now: now()),
            let lyrics = try Self.parseLyrics(from: entry.body) {
@@ -177,7 +177,7 @@ final class LRCLIBLyricsProvider: LyricsRepository {
               let list = try? JSONDecoder().decode([TrackResponse].self, from: data)
         else { return nil }
 
-        let toleranceMs = 5_000
+        let toleranceMs = 3_000
         let matching = list.filter { response in
             guard TrackMatcher.titlesMatch(response.trackName, track.title),
                   TrackMatcher.artistsMatch(response.artistName, track.artist) else { return false }

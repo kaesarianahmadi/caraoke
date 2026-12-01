@@ -6,6 +6,7 @@ import Foundation
 /// Format:
 /// - Base64 payload → 4-byte ASCII magic `"krc1"` + XOR-obfuscated zlib stream
 /// - 16-byte XOR key (public KRC spec) → standard zlib (2-byte header + raw deflate)
+/// - Header tags include `[offset:±ms]`
 /// - Decoded UTF-8 lines: `[lineStartMs,lineDurationMs]<wordOffsetMs,wordDurationMs,0>token...`
 enum KRCParser {
     private static let magic: [UInt8] = [0x6B, 0x72, 0x63, 0x31] // "krc1"
@@ -38,8 +39,8 @@ enum KRCParser {
         return String(data: inflated, encoding: .utf8)
     }
 
-    /// Parses decoded KRC UTF-8 text into full lines + 4-word millisecond phrases,
-    /// stripping intro credit banners (`Title - Artist`, `Lyrics by：...`, `Composed by：...`).
+    /// Parses decoded KRC UTF-8 text into full lines + true word-timed phrases,
+    /// applying `[offset:±ms]` and stripping intro credit banners.
     static func parseDecoded(_ text: String,
                              title: String? = nil,
                              artist: String? = nil,
@@ -48,15 +49,24 @@ enum KRCParser {
             let startMs: Int
             let endMs: Int
             let fullText: String
-            let tokens: [(startMs: Int, endMs: Int, text: String)]
+            let words: [TimedWord]
+            let isCJK: Bool
         }
 
+        var offsetMs = 0
         var rows: [RawLine] = []
+
         for rawRow in text.components(separatedBy: .newlines) {
             let trimmed = rawRow.trimmingCharacters(in: .whitespacesAndNewlines)
             guard trimmed.hasPrefix("["),
                   let closeBracket = trimmed.firstIndex(of: "]") else { continue }
             let header = trimmed[trimmed.index(after: trimmed.startIndex)..<closeBracket]
+
+            if let parsedOffset = parseOffsetTag(header) {
+                offsetMs = parsedOffset
+                continue
+            }
+
             let comps = header.split(separator: ",")
             guard comps.count == 2,
                   let lineStart = Int(comps[0]),
@@ -65,24 +75,37 @@ enum KRCParser {
 
             let body = String(trimmed[trimmed.index(after: closeBracket)...])
             let tokens = parseWordTokens(body, lineStartMs: lineStart)
+            let assembled = assembleTimedWords(from: tokens)
             let reconstructed: String
-            if !tokens.isEmpty {
-                reconstructed = normalizeSpaces(tokens.map(\.text).joined())
+            if !assembled.words.isEmpty {
+                reconstructed = joinWords(assembled.words.map(\.text), isCJK: assembled.isCJK)
             } else {
-                reconstructed = normalizeSpaces(body)
+                reconstructed = cleanPlainText(body)
             }
             guard !reconstructed.isEmpty else { continue }
             rows.append(RawLine(
                 startMs: lineStart,
                 endMs: lineStart + max(1, lineDur),
                 fullText: reconstructed,
-                tokens: tokens
+                words: assembled.words,
+                isCJK: assembled.isCJK
             ))
         }
         guard !rows.isEmpty else { return nil }
 
+        // Apply [offset:±ms] (positive shifts earlier, matching LRC convention).
+        let shifted = rows.map { row -> RawLine in
+            let s = max(0, row.startMs - offsetMs)
+            let e = max(s + 1, row.endMs - offsetMs)
+            let shiftedWords = row.words.map { w -> TimedWord in
+                let ws = max(0, w.startMs - offsetMs)
+                return TimedWord(startMs: ws, endMs: max(ws + 1, w.endMs - offsetMs), text: w.text)
+            }
+            return RawLine(startMs: s, endMs: e, fullText: row.fullText, words: shiftedWords, isCJK: row.isCJK)
+        }
+
         // Strip credit lines and leading "Title - Artist" intro banner.
-        var filtered = LRCParser.filterCredits(rows) { $0.fullText }
+        var filtered = LRCParser.filterCredits(shifted) { $0.fullText }
         if filtered.count > 1, let first = filtered.first,
            isTitleBanner(first.fullText, startMs: first.startMs, title: title, artist: artist) {
             filtered.removeFirst()
@@ -99,20 +122,19 @@ enum KRCParser {
             let lineEnd = max(lineStart + 1, row.endMs)
             fullLines.append(LyricLine(startMs: lineStart, text: row.fullText, endMs: lineEnd))
 
-            // Group KRC tokens into whole words (preserving multi-token words / CJK).
-            let words = assembleWords(from: row.tokens)
-            if words.count >= 2 {
+            let chunkLimit = row.isCJK ? limit * 2 : limit
+            if row.words.count >= 2 {
                 usedWordTiming = true
-                var chunkWords: [(startMs: Int, endMs: Int, text: String)] = []
-                for word in words {
-                    if chunkWords.count == limit {
-                        appendChunk(chunkWords, to: &compact)
+                var chunkWords: [TimedWord] = []
+                for word in row.words {
+                    if chunkWords.count == chunkLimit {
+                        appendChunk(chunkWords, isCJK: row.isCJK, to: &compact)
                         chunkWords.removeAll(keepingCapacity: true)
                     }
                     chunkWords.append(word)
                 }
                 if !chunkWords.isEmpty {
-                    appendChunk(chunkWords, to: &compact)
+                    appendChunk(chunkWords, isCJK: row.isCJK, to: &compact)
                 }
             } else {
                 let start = compact.last.map { max($0.startMs + 1, lineStart) } ?? lineStart
@@ -121,19 +143,161 @@ enum KRCParser {
         }
 
         guard !fullLines.isEmpty else { return nil }
-        let phrases = usedWordTiming ? compact : LyricSegmenter.segmentTimedLines(fullLines, maxWords: limit)
-        return LyricTrack(lines: fullLines, compactPhrases: phrases, hasWordTiming: usedWordTiming)
+        return LyricTrack(
+            lines: fullLines,
+            compactPhrases: usedWordTiming ? compact : fullLines,
+            hasWordTiming: usedWordTiming
+        )
+    }
+
+    // MARK: - Shared Word Assembly (used by both KRCParser and LRCParser)
+
+    struct TimedWord {
+        var startMs: Int
+        var endMs: Int
+        var text: String
+    }
+
+    /// Merges raw syllable/character tokens into whole words while preserving natural spacing:
+    /// - Splits multi-word tokens containing internal spaces.
+    /// - Re-attaches standalone punctuation (`","`, `"!"`, `"?"`, `"."`) and English
+    ///   contraction suffixes (`"'m"`, `"'t"`, `"'s"`, `"'re"`, `"'ve"`, `"'ll"`, `"'d"`)
+    ///   to the previous word with zero stray space.
+    /// - Attaches opening brackets/quotes (`"("`, `"["`) to the following word.
+    /// - Keeps CJK tokens unspaced when the line has no whitespace boundaries.
+    static func assembleTimedWords(
+        from tokens: [(startMs: Int, endMs: Int, text: String)]
+    ) -> (words: [TimedWord], isCJK: Bool) {
+        guard !tokens.isEmpty else { return ([], false) }
+
+        let combined = tokens.map(\.text).joined()
+        let hasSpaces = combined.contains(where: { $0.isWhitespace })
+        let cjkLine = !hasSpaces && containsCJK(combined)
+
+        if cjkLine {
+            let units = tokens.compactMap { token -> TimedWord? in
+                let t = token.text.trimmingCharacters(in: .whitespacesAndNewlines)
+                guard !t.isEmpty else { return nil }
+                return TimedWord(startMs: token.startMs, endMs: max(token.startMs + 1, token.endMs), text: t)
+            }
+            return (units, true)
+        }
+
+        var words: [TimedWord] = []
+        var current = ""
+        var currentStart = 0
+        var currentEnd = 0
+        var pendingPrefix = ""
+        var pendingPrefixStart: Int?
+
+        func emitWord(_ text: String, start: Int, end: Int) {
+            let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !trimmed.isEmpty else { return }
+
+            if isOpeningPunctuation(trimmed) {
+                if pendingPrefix.isEmpty { pendingPrefixStart = start }
+                pendingPrefix.append(trimmed)
+                return
+            }
+
+            if (isClosingPunctuation(trimmed) || isContractionSuffix(trimmed)), !words.isEmpty, pendingPrefix.isEmpty {
+                words[words.count - 1].text.append(trimmed)
+                words[words.count - 1].endMs = max(words[words.count - 1].endMs, end)
+                return
+            }
+
+            let finalStart = pendingPrefixStart ?? start
+            let finalText = pendingPrefix + trimmed
+            pendingPrefix = ""
+            pendingPrefixStart = nil
+            words.append(TimedWord(startMs: finalStart, endMs: max(finalStart + 1, end), text: finalText))
+        }
+
+        func flush() {
+            if !current.isEmpty {
+                emitWord(current, start: currentStart, end: currentEnd)
+                current = ""
+            }
+        }
+
+        for token in tokens {
+            let raw = token.text
+            if raw.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                flush()
+                continue
+            }
+
+            let leadingSpace = raw.first?.isWhitespace == true
+            let trailingSpace = raw.last?.isWhitespace == true
+            let pieces = raw.split(whereSeparator: { $0.isWhitespace }).map(String.init)
+            guard !pieces.isEmpty else {
+                flush()
+                continue
+            }
+
+            if leadingSpace { flush() }
+
+            if pieces.count == 1 {
+                if current.isEmpty { currentStart = token.startMs }
+                current.append(pieces[0])
+                currentEnd = token.endMs
+                if trailingSpace { flush() }
+            } else {
+                // Multi-word token (e.g. "in the "): split cleanly across internal spaces.
+                let span = max(1, token.endMs - token.startMs)
+                for (idx, piece) in pieces.enumerated() {
+                    let pieceStart = token.startMs + (span * idx) / pieces.count
+                    let pieceEnd = token.startMs + (span * (idx + 1)) / pieces.count
+                    if idx == 0 {
+                        if current.isEmpty { currentStart = pieceStart }
+                        current.append(piece)
+                        currentEnd = max(currentStart + 1, pieceEnd)
+                        flush()
+                    } else if idx == pieces.count - 1 {
+                        currentStart = pieceStart
+                        current = piece
+                        currentEnd = max(pieceStart + 1, token.endMs)
+                        if trailingSpace { flush() }
+                    } else {
+                        emitWord(piece, start: pieceStart, end: max(pieceStart + 1, pieceEnd))
+                    }
+                }
+            }
+        }
+        flush()
+
+        if !pendingPrefix.isEmpty {
+            if !words.isEmpty {
+                words[words.count - 1].text.append(pendingPrefix)
+            } else {
+                let s = pendingPrefixStart ?? tokens[0].startMs
+                words.append(TimedWord(startMs: s, endMs: s + 1, text: pendingPrefix))
+            }
+        }
+
+        return (words, false)
+    }
+
+    static func joinWords(_ words: [String], isCJK: Bool) -> String {
+        if isCJK { return words.joined() }
+        return words.joined(separator: " ")
     }
 
     // MARK: - Internals
 
-    private static func appendChunk(_ chunk: [(startMs: Int, endMs: Int, text: String)], to out: inout [LyricLine]) {
+    private static func appendChunk(_ chunk: [TimedWord], isCJK: Bool, to out: inout [LyricLine]) {
         guard let first = chunk.first, let last = chunk.last else { return }
-        let text = chunk.map(\.text).joined(separator: " ")
+        let text = joinWords(chunk.map(\.text), isCJK: isCJK)
         guard !text.isEmpty else { return }
         let start = out.last.map { max($0.startMs + 1, first.startMs) } ?? first.startMs
         let end = max(start + 1, last.endMs)
         out.append(LyricLine(startMs: start, text: text, endMs: end))
+    }
+
+    private static func parseOffsetTag(_ tag: Substring) -> Int? {
+        let lower = tag.lowercased()
+        guard lower.hasPrefix("offset:") else { return nil }
+        return Int(tag.dropFirst("offset:".count).trimmingCharacters(in: .whitespaces))
     }
 
     private static func parseWordTokens(_ body: String, lineStartMs: Int) -> [(startMs: Int, endMs: Int, text: String)] {
@@ -159,37 +323,32 @@ enum KRCParser {
         return out
     }
 
-    /// Merges syllable/whitespace KRC tokens into whole words with accurate start/end times.
-    private static func assembleWords(from tokens: [(startMs: Int, endMs: Int, text: String)]) -> [(startMs: Int, endMs: Int, text: String)] {
-        var words: [(startMs: Int, endMs: Int, text: String)] = []
-        var current = ""
-        var currentStart = 0
-        var currentEnd = 0
+    private static func isClosingPunctuation(_ s: String) -> Bool {
+        let closing = CharacterSet(charactersIn: ",.!?;:)]}…、。！？，；：）》】")
+        return !s.isEmpty && s.unicodeScalars.allSatisfy { closing.contains($0) }
+    }
 
-        func flush() {
-            let trimmed = current.trimmingCharacters(in: .whitespacesAndNewlines)
-            if !trimmed.isEmpty {
-                words.append((currentStart, max(currentStart + 1, currentEnd), trimmed))
-            }
-            current = ""
-        }
+    private static func isOpeningPunctuation(_ s: String) -> Bool {
+        let opening = CharacterSet(charactersIn: "([{（《【")
+        return !s.isEmpty && s.unicodeScalars.allSatisfy { opening.contains($0) }
+    }
 
-        for token in tokens {
-            let raw = token.text
-            if raw.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                flush()
-                continue
-            }
-            let leadingSpace = raw.first?.isWhitespace == true
-            let trailingSpace = raw.last?.isWhitespace == true
-            if leadingSpace { flush() }
-            if current.isEmpty { currentStart = token.startMs }
-            current.append(raw.trimmingCharacters(in: .whitespacesAndNewlines))
-            currentEnd = token.endMs
-            if trailingSpace { flush() }
+    private static func isContractionSuffix(_ s: String) -> Bool {
+        guard let first = s.first, first == "'" || first == "’" else { return false }
+        let suffix = s.dropFirst().lowercased()
+        return ["m", "s", "t", "re", "ve", "ll", "d", "n", "em"].contains(suffix)
+    }
+
+    private static func containsCJK(_ s: String) -> Bool {
+        s.unicodeScalars.contains { scalar in
+            (0x4E00...0x9FFF).contains(scalar.value)
+                || (0x3040...0x30FF).contains(scalar.value)
+                || (0xAC00...0xD7AF).contains(scalar.value)
         }
-        flush()
-        return words
+    }
+
+    private static func cleanPlainText(_ s: String) -> String {
+        s.split(whereSeparator: { $0.isWhitespace }).joined(separator: " ")
     }
 
     private static func isTitleBanner(_ text: String, startMs: Int, title: String?, artist: String?) -> Bool {
@@ -201,7 +360,7 @@ enum KRCParser {
                 if !nt.isEmpty && (normLine == nt || text.lowercased().contains(nt)) {
                     if let artist, !artist.isEmpty {
                         let na = TrackMatcher.normalizeArtist(artist)
-                        if !na.isEmpty && TrackMatcher.normalizeArtist(text).contains(na) || text.lowercased().contains(na) {
+                        if !na.isEmpty && (TrackMatcher.normalizeArtist(text).contains(na) || text.lowercased().contains(na)) {
                             return true
                         }
                     } else {
@@ -213,15 +372,10 @@ enum KRCParser {
         return false
     }
 
-    private static func normalizeSpaces(_ s: String) -> String {
-        s.split(whereSeparator: { $0.isWhitespace }).joined(separator: " ")
-    }
-
     /// Inflates a standard RFC 1950 zlib byte stream using Apple's native `Compression`
     /// framework (`COMPRESSION_ZLIB` operates on the raw deflate payload after the 2-byte header).
     private static func inflateZlib(_ bytes: [UInt8]) -> Data? {
         guard bytes.count > 6 else { return nil }
-        // Standard zlib header starts with CMF=0x78 (deflate, 32K window)
         let hasZlibHeader = bytes[0] == 0x78
         let startOffset = hasZlibHeader ? 2 : 0
         let endOffset = hasZlibHeader ? bytes.count - 4 : bytes.count

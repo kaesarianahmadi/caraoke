@@ -39,7 +39,7 @@ final class KugouLyricsProvider: LyricsRepository {
     }
 
     func lyrics(for track: TrackSignature) async throws -> LyricTrack? {
-        let key = "krc-v1|" + TrackMatcher.signature(title: track.title, artist: track.artist, durationMs: track.durationMs)
+        let key = "krc-v2|" + TrackMatcher.signature(title: track.title, artist: track.artist, durationMs: track.durationMs)
         if let cache, let entry = cache.retrieve(for: key), cache.isFresh(entry),
            let b64 = String(data: entry.body, encoding: .utf8),
            let parsed = KRCParser.parse(base64Content: b64, title: track.title, artist: track.artist) {
@@ -86,15 +86,15 @@ final class KugouLyricsProvider: LyricsRepository {
         let wantTitle = TrackMatcher.normalizeTitle(track.title)
         let matched = candidates.filter { cand in
             let candTitle = TrackMatcher.normalizeTitle(cand.song ?? "")
-            guard !candTitle.isEmpty, (candTitle == wantTitle || candTitle.contains(wantTitle)) else { return false }
+            guard !candTitle.isEmpty, candTitle == wantTitle else { return false }
             if let singer = cand.singer, !singer.trimmingCharacters(in: .whitespaces).isEmpty {
                 guard TrackMatcher.artistsMatch(singer, track.artist) else { return false }
             }
-            if let wantedDur = track.durationMs, wantedDur > 0, let candDur = cand.duration, candDur > 0 {
-                return abs(candDur - wantedDur) <= 8_000
+            if let wantedDur = track.durationMs, wantedDur > 0 {
+                guard let candDur = cand.duration, candDur > 0 else { return false }
+                return abs(candDur - wantedDur) <= 3_000
             }
-            // Allow `duration == 0` candidates only on exact normalized title + artist match.
-            return candTitle == wantTitle
+            return true
         }
 
         return matched.max { lhs, rhs in

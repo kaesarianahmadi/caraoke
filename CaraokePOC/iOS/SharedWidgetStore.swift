@@ -97,27 +97,6 @@ enum SharedWidgetStore {
             reloadLog.notice("reloadTimeline kind=\(kind.rawValue, privacy: .public) reason=\(reason, privacy: .public)")
             WidgetCenter.shared.reloadTimelines(ofKind: kind.rawValue)
         }
-        if !kinds.isDisjoint(with: Kind.carPlayLyricSurfaces), reason != "settings-changed" {
-            let nowMs = Int(Date().timeIntervalSince1970 * 1000)
-            fileQueue.async {
-                access(fallback: ()) { files in
-                    try files.updateTelemetry { WidgetReloadPolicy.noteReloadRequested(&$0, nowMs: nowMs) }
-                }
-            }
-        }
-    }
-
-    static func readDisplayDensity() async -> WidgetDisplayDensity {
-        let nowMs = Int(Date().timeIntervalSince1970 * 1000)
-        let telemetry = await onFileQueue(fallback: .empty) { try $0.readTelemetry() }
-        return WidgetReloadPolicy.density(for: telemetry, nowMs: nowMs)
-    }
-
-    static func recordTimelineRendered() async {
-        let nowMs = Int(Date().timeIntervalSince1970 * 1000)
-        await onFileQueue(fallback: ()) { files in
-            try files.updateTelemetry { WidgetReloadPolicy.noteTimelineRendered(&$0, nowMs: nowMs) }
-        }
     }
 
     private static let reloadLog = Logger(subsystem: "com.caraoke.poc", category: "widgetreload")

@@ -250,8 +250,7 @@ private struct CaraokeCarPlayLyricsWidgetView: View {
                 previousLines: entry.previousLines, upcomingLines: entry.upcomingLines,
                 title: entry.title, artist: entry.artist, status: entry.status,
                 fontSize: 15, foreground: foreground, boldText: entry.settings.boldText,
-                topInset: entry.status == .expired ? 30 : 0, slideTransitions: true,
-                density: entry.density))
+                topInset: entry.status == .expired ? 30 : 0, slideTransitions: true))
     }
 }
 
@@ -277,8 +276,7 @@ private struct CaraokeCarPlayHybridWidgetView: View {
                     previousLines: entry.previousLines, upcomingLines: entry.upcomingLines,
                     title: entry.title, artist: entry.artist, status: entry.status,
                     fontSize: 15, foreground: fg, boldText: entry.settings.boldText,
-                    topInset: entry.status == .expired ? 30 : 0, slideTransitions: true,
-                    density: entry.density))
+                    topInset: entry.status == .expired ? 30 : 0, slideTransitions: true))
             .frame(maxHeight: .infinity)
             .layoutPriority(1)
             CaraokeCarPlayProgress(progress: entry.progress, tint: fg)

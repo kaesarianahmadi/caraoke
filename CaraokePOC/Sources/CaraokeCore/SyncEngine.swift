@@ -141,6 +141,17 @@ final class SyncEngine {
         ))
     }
 
+    /// Seconds until the next timed lyric/phrase boundary in memory, or `nil`
+    /// when idle, paused, or past the final line.
+    func nextBoundaryDelaySeconds(minDelay: TimeInterval = 0.25,
+                                  maxDelay: TimeInterval = 5.0) -> TimeInterval? {
+        guard let anchor, anchor.isPlaying, !lines.isEmpty else { return nil }
+        let pos = max(0, Self.extrapolatedPositionMs(anchor: anchor, at: now()) + lyricOffsetMs)
+        guard let next = lines.first(where: { $0.timeMs > pos + 50 }) else { return nil }
+        let delta = Double(next.timeMs - pos) / 1000.0
+        return max(minDelay, min(delta, maxDelay))
+    }
+
     // MARK: - Pure helpers
 
     static func extrapolatedPositionMs(anchor: NowPlayingState, at date: Date) -> Int {

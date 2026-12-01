@@ -42,8 +42,8 @@ final class FallbackLyricsProvider: LyricsRepository {
                 group.addTask { (1, await kugouTask.value) }
                 group.addTask { (2, await ytmTask.value) }
                 group.addTask {
-                    try? await Task.sleep(for: .milliseconds(450))
-                    return (10, nil) // short LRCLIB-over-Kugou preference window
+                    try? await Task.sleep(for: .milliseconds(900))
+                    return (10, nil) // LRCLIB-over-Kugou word-sync preference window
                 }
                 group.addTask {
                     try? await Task.sleep(for: .milliseconds(1800))
