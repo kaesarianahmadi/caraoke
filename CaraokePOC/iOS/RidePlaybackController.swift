@@ -25,7 +25,7 @@ final class RidePlaybackController: ObservableObject {
     @Published private(set) var spotifyNeedsAllowlist = false
     @Published private(set) var isPlayerPlaying = false
 
-    /// Delivered on 4 Hz sync ticks without triggering `objectWillChange` on
+    /// Delivered on sync ticks without triggering `objectWillChange` on
     /// parent containers — only leaf clock views observe `PlaybackClock`.
     var onClockTick: ((Int, Int?, LyricStatus) -> Void)?
 
@@ -45,6 +45,7 @@ final class RidePlaybackController: ObservableObject {
     private var lyricsFetchTask: Task<Void, Never>?
     private var artworkFetchTask: Task<Void, Never>?
     private var lastTrack: LyricTrack?
+    private var widgetPages: [LyricLine] = []
 
     /// Tracks wall-clock start anchor to detect genuine user seeks
     /// and immediately re-anchor widget timelines.
@@ -57,6 +58,7 @@ final class RidePlaybackController: ObservableObject {
     private var forceWidgetReload = false
 
     private var chainedTrack: LyricTrack?
+    private var chainedPages: [LyricLine] = []
     private var chainedNext: TransportControl.QueuedTrack?
     private var chainTask: Task<Void, Never>?
     private var chainedArtwork: Data?
@@ -105,7 +107,7 @@ final class RidePlaybackController: ObservableObject {
     func start() {
         isRunning = true
         audioKeeper.start()
-        apple.start()
+        if coordinator.pin != .spotify { apple.start() }
         if FeatureFlags.spotifyEnabled && coordinator.pin != .appleMusic {
             spotify.start()
         }
@@ -159,8 +161,12 @@ final class RidePlaybackController: ObservableObject {
     }
 
     func setSourcePin(_ pin: SourcePin) {
+        guard coordinator.pin != pin else { return }
+        resyncGeneration &+= 1
         coordinator.pin = pin
-        guard isRunning, FeatureFlags.spotifyEnabled else { return }
+        guard isRunning else { return }
+        if pin == .spotify { apple.stop() } else { apple.start() }
+        guard FeatureFlags.spotifyEnabled else { return }
         if pin == .appleMusic {
             spotify.stop()
             spotify.emitIdle()
@@ -172,6 +178,7 @@ final class RidePlaybackController: ObservableObject {
     func setLyricOffsetMs(_ ms: Int) {
         let clamped = max(-5000, min(5000, ms))
         SharedWidgetStore.updateSettings { $0.lyricOffsetMs = clamped }
+        activity.invalidatePolicy()
         engine.setLyricOffsetMs(clamped)
         recordSeekBaseline()
         forceWidgetReload = true
@@ -187,6 +194,18 @@ final class RidePlaybackController: ObservableObject {
         guard isRunning else { return }
         activity.reconcileDelivery()
         engine.tick()
+    }
+
+    func resumePlayback() async {
+        guard isRunning else { return }
+        if coordinator.pin != .spotify { apple.refresh() }
+        reconcileActivity()
+        if FeatureFlags.spotifyEnabled, coordinator.pin != .appleMusic {
+            _ = await spotify.pollOnce(automatic: true)
+        }
+        guard isRunning, !Task.isCancelled else { return }
+        forceWidgetReload = true
+        reconcileActivity()
     }
 
     /// Recheck the clock at least once a second during active playback.
@@ -287,15 +306,16 @@ final class RidePlaybackController: ObservableObject {
         let prefetched: LyricTrack?
         if isNewTrack, state.source == .spotify, let queued = chainedNext,
            queued.title == state.title, queued.artist == state.artist,
-           queued.album == state.album, queued.durationMs == state.durationMs {
+           queued.album == state.album, let duration = state.durationMs,
+           abs(queued.durationMs - duration) <= 500 {
             prefetched = chainedTrack
         } else {
             prefetched = nil
         }
         let shouldFetch = isNewTrack || retryLyrics
         if shouldFetch {
-            playbackGeneration &+= 1
             clearTrack()
+            forceWidgetReload = true
             lastWidgetPausedPositionMs = nil
             trackStartEpochMs = 0
             lastTrackedStartMs = nil
@@ -304,9 +324,7 @@ final class RidePlaybackController: ObservableObject {
             lyricState = .loading
         }
         let gen = playbackGeneration
-        if let prefetched {
-            applyLyrics(prefetched)
-        }
+        if let prefetched { applyLyrics(prefetched, durationMs: state.durationMs) }
         engine.apply(state)
         guard shouldFetch else {
             reanchorWidgetOnSeekIfNeeded()
@@ -331,35 +349,36 @@ final class RidePlaybackController: ObservableObject {
             }
         }
 
-        if prefetched?.hasWordTiming == true {
-            startChainFetch()
-            return
-        }
+        // The next song can have lyrics even when this one is instrumental or offline.
+        startChainFetch()
+        if let prefetched, prefetched.hasWordTiming, prefetched.durationMs >= (state.durationMs ?? 0) / 2 { return }
         let signature = TrackSignature(
             title: state.title, artist: state.artist,
             album: state.album, durationMs: state.durationMs
         )
         lyricsFetchTask = Task { [weak self] in
             guard let self else { return }
-            for attempt in 0..<3 {
+            var attempt = 0
+            while self.isRunning {
                 if Task.isCancelled || self.playbackGeneration != gen { return }
                 let fetched: LyricTrack?
                 do {
                     fetched = try await self.provider.lyrics(for: signature) { @MainActor [weak self] provisional in
                         guard let self, !Task.isCancelled, self.playbackGeneration == gen else { return }
-                        if self.lastTrack == nil { self.applyLyrics(provisional) }
+                        if self.lastTrack == nil { self.applyLyrics(provisional, durationMs: state.durationMs) }
                     }
                 } catch {
                     guard !Task.isCancelled, self.playbackGeneration == gen else { return }
-                    if attempt < 2 {
-                        try? await Task.sleep(for: .seconds(5))
-                        continue
-                    }
-                    if self.lastTrack == nil {
+                    if attempt >= 2 && self.lastTrack == nil {
                         self.lyricState = .noLyrics
                         self.engine.tick()
                     }
-                    return
+                    // Retry transport failures while this song is current. A
+                    // definitive empty response below ends the search.
+                    let delay: TimeInterval = attempt < 2 ? 5 : 60
+                    attempt += 1
+                    do { try await Task.sleep(for: .seconds(delay)) } catch { return }
+                    continue
                 }
                 guard !Task.isCancelled, self.playbackGeneration == gen else { return }
                 guard let track = fetched else {
@@ -369,20 +388,23 @@ final class RidePlaybackController: ObservableObject {
                     }
                     return
                 }
-                if self.lastTrack == nil || track.hasWordTiming { self.applyLyrics(track) }
-                self.startChainFetch()
+                if track != self.lastTrack, prefetched.map({ track.isBetter(than: $0) }) ?? true {
+                    self.applyLyrics(track, durationMs: state.durationMs)
+                }
                 return
             }
         }
     }
 
-    private func applyLyrics(_ track: LyricTrack) {
+    private func applyLyrics(_ track: LyricTrack, durationMs: Int?) {
         lastTrack = track
         allLines = track.lines
         lyricState = .playing
         forceWidgetReload = true
         activity.invalidatePolicy()
-        engine.setLyrics(track.compactDisplayLines.map {
+        let pages = track.displayPages(durationMs: durationMs)
+        widgetPages = track.widgetLines(from: pages)
+        engine.setLyrics(pages.map {
             LRCLine(timeMs: $0.startMs, text: $0.text, translation: $0.translation, endMs: $0.endMs)
         })
         recordSeekBaseline()
@@ -390,12 +412,16 @@ final class RidePlaybackController: ObservableObject {
     }
 
     private func clearTrack() {
+        playbackGeneration &+= 1
         lyricsFetchTask?.cancel()
         artworkFetchTask?.cancel()
         chainTask?.cancel()
         engine.apply(nil)
         lastTrack = nil
+        widgetPages = []
+        activity.invalidatePolicy()
         chainedTrack = nil
+        chainedPages = []
         chainedNext = nil
         chainedArtwork = nil
         chainedArtworkHex = nil
@@ -411,15 +437,11 @@ final class RidePlaybackController: ObservableObject {
     }
 
     private func startChainFetch() {
-        chainTask?.cancel()
-        chainedTrack = nil
-        chainedNext = nil
-        chainedArtwork = nil
-        chainedArtworkHex = nil
         guard engine.anchor?.source == .spotify else { return }
         chainTask = Task { [weak self] in
             guard let self else { return }
-            guard let queued = await TransportControl.spotifyNextInQueue(),
+            guard let current = self.engine.anchor,
+                  let queued = await TransportControl.spotifyNextInQueue(current: current),
                   !Task.isCancelled, queued.durationMs > 0 else { return }
             let signature = TrackSignature(title: queued.title, artist: queued.artist,
                                            album: queued.album, durationMs: queued.durationMs)
@@ -428,6 +450,7 @@ final class RidePlaybackController: ObservableObject {
                   !Task.isCancelled, !next.lines.isEmpty else { return }
             self.chainedNext = queued
             self.chainedTrack = next
+            self.chainedPages = next.widgetLines(from: next.displayPages(durationMs: queued.durationMs))
             let art = await artwork
             guard !Task.isCancelled else { return }
             self.chainedArtwork = art?.data
@@ -462,7 +485,7 @@ final class RidePlaybackController: ObservableObject {
         }
     }
 
-    /// Renders extrapolated position with strict `!=` deduplication so 4 Hz
+    /// Renders extrapolated position with strict `!=` deduplication so
     /// clock ticks never trigger unnecessary SwiftUI layout passes.
     private func render(_ position: LyricsPosition?) {
         guard let position else { return }
@@ -540,7 +563,7 @@ final class RidePlaybackController: ObservableObject {
         }
 
         var widgetLines = lastTrack?.lines.map { SharedLyricLine($0) } ?? []
-        var compact = lastTrack?.widgetLines.map { SharedLyricLine($0) } ?? []
+        var compact = widgetPages.map { SharedLyricLine($0) }
         let spanMs = snapshot.durationMs ?? 0
         var nextStartMs = 0
         var nextDurationMs = 0
@@ -550,7 +573,7 @@ final class RidePlaybackController: ObservableObject {
            spanMs > 0, queued.durationMs > 0,
            let lastLine = widgetLines.last, lastLine.timeMs < spanMs {
             widgetLines += chained.lines.map { SharedLyricLine($0, offset: spanMs) }
-            compact += chained.widgetLines.map { SharedLyricLine($0, offset: spanMs) }
+            compact += chainedPages.map { SharedLyricLine($0, offset: spanMs) }
             nextStartMs = spanMs
             nextDurationMs = queued.durationMs
             nextTitle = queued.title
@@ -586,6 +609,7 @@ final class RidePlaybackController: ObservableObject {
             observedAtEpochMs: Int(Date().timeIntervalSince1970 * 1000)
         )
         if compact != widgetLines { payload.carPlayLines = compact }
+        payload.pausedLyricPositionMs = snapshot.isPlaying ? nil : anchor.positionMs + engine.lyricOffsetMs
         SharedWidgetStore.write(payload)
 
         let baked = WidgetTimelineBuilder.entries(for: payload.forCarPlay(), now: Date(), includeOutro: true)
@@ -680,7 +704,7 @@ final class RidePlaybackController: ObservableObject {
         if !bake.staticWhilePlaying { selfHealFiredStatic = false }
         let shownLine = bake.stamps.last(where: { $0.dateMs <= nowMs })?.lineIndex ?? -1
         let positionMs = engine.positionSubject.value?.positionMs ?? 0
-        let expected = lastTrack?.widgetLines.lastIndex { $0.startMs <= positionMs }
+        let expected = widgetPages.lastIndex { $0.startMs <= positionMs }
         let diverged = abs((expected ?? -1) - shownLine) > 1
         if !diverged { selfHealFiredDivergence = false }
 

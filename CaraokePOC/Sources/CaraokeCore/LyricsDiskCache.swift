@@ -1,4 +1,5 @@
 import Foundation
+import CryptoKit
 
 /// One cached lyrics record: the raw provider response for a track, stored
 /// with a timestamp so freshness is decidable at read time.
@@ -35,8 +36,8 @@ final class LyricsDiskCache {
     }
 
     private func fileURL(for key: String) -> URL {
-        // The signature contains "|" — percent-encode to a single safe token.
-        let token = key.addingPercentEncoding(withAllowedCharacters: .alphanumerics) ?? key
+        // Album credits and percent-encoded multilingual titles can exceed NAME_MAX.
+        let token = SHA256.hash(data: Data(key.utf8)).map { String(format: "%02x", $0) }.joined()
         return directory.appendingPathComponent("\(token).json")
     }
 

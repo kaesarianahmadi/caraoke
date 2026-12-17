@@ -252,7 +252,7 @@ enum TransportControl {
     /// `user-read-playback-state` scope the ride pipeline already polls with, so
     /// it costs no extra consent. Nil when nothing is queued, the token is gone,
     /// or the player is driving something else.
-    static func spotifyNextInQueue(timeout: TimeInterval = 6) async -> QueuedTrack? {
+    static func spotifyNextInQueue(current: NowPlayingState, timeout: TimeInterval = 6) async -> QueuedTrack? {
         guard let token = await accessToken(),
               let url = URL(string: "https://api.spotify.com/v1/me/player/queue") else { return nil }
         var request = URLRequest(url: url)
@@ -261,8 +261,13 @@ enum TransportControl {
         guard let (data, response) = try? await URLSession.shared.data(for: request),
               let http = response as? HTTPURLResponse, http.statusCode == 200,
               let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let playing = json["currently_playing"] as? [String: Any],
+              playing["name"] as? String == current.title,
+              (playing["artists"] as? [[String: Any]])?.first?["name"] as? String == current.artist,
+              (playing["album"] as? [String: Any])?["name"] as? String == current.album,
               let next = (json["queue"] as? [[String: Any]])?.first,
-              let title = next["name"] as? String else { return nil }
+              let title = next["name"] as? String, let duration = next["duration_ms"] as? Int,
+              (1...86_400_000).contains(duration) else { return nil }
         let artists = (next["artists"] as? [[String: Any]])?.compactMap { $0["name"] as? String } ?? []
         let album = (next["album"] as? [String: Any])?["name"] as? String
         // Spotify orders `images` widest-first; take the first that has a URL.
@@ -273,7 +278,7 @@ enum TransportControl {
         let queued = QueuedTrack(title: title,
                                  artist: artists.first ?? "",
                                  album: album,
-                                 durationMs: next["duration_ms"] as? Int ?? 0,
+                                 durationMs: duration,
                                  artworkURL: artworkURL)
         log("queue lookahead: \(queued.title)")
         return queued

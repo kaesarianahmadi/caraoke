@@ -134,11 +134,12 @@ enum LRCParser {
             let nextStart = index + 1 < filtered.count ? filtered[index + 1].timeMs : Int.max
             if assembled.words.count >= 2, row.words.first?.timeMs == row.timeMs,
                row.words.allSatisfy({ $0.timeMs < nextStart }),
-               Set(row.words.map(\.timeMs)).count >= 2 {
+               Set(assembled.words.map(\.startMs)).count >= 2 {
                 hasWordTiming = true
                 var chunkWords: [KRCParser.TimedWord] = []
                 for word in assembled.words {
-                    if chunkWords.count == chunkLimit {
+                    if let last = chunkWords.last, word.startMs > last.startMs,
+                       chunkWords.count >= chunkLimit || !LyricSegmenter.fitsRow(KRCParser.joinWords(chunkWords.map(\.text) + [word.text], isCJK: assembled.isCJK)) {
                         if let first = chunkWords.first {
                             let start = compact.last.map { max($0.startMs + 1, first.startMs) } ?? first.startMs
                             let text = KRCParser.joinWords(chunkWords.map(\.text), isCJK: assembled.isCJK)

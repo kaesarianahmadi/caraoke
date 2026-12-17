@@ -659,7 +659,7 @@ final class TestRunner {
             let dirF = FileManager.default.temporaryDirectory
                 .appendingPathComponent("lrclib-f-\(UUID().uuidString)")
             let cacheF = LyricsDiskCache(directory: dirF)
-            cacheF.store(syncedJSON, for: "lrclib|" + TrackMatcher.signature(title: "Demo Song", artist: "Demo Artist", durationMs: 210_000),
+            cacheF.store(syncedJSON, for: "lrclib|" + sig.cacheKey,
                          at: fixedNow.addingTimeInterval(-31 * 24 * 3600))
             MockURLProtocol.handler = { _ in
                 (MockURLProtocol.httpResponse(429, headers: ["Retry-After": "120"]), Data("null".utf8))
@@ -790,6 +790,9 @@ final class TestRunner {
             // cache clearAll
             let caDir = FileManager.default.temporaryDirectory.appendingPathComponent("cache-clear-\(UUID().uuidString)")
             let caCache = LyricsDiskCache(directory: caDir)
+            let longKey = String(repeating: "アーティスト／アルバム", count: 30)
+            caCache.store(Data("long".utf8), for: longKey, at: Date())
+            checkEqual("longMultilingualCacheKey", caCache.retrieve(for: longKey)?.body, Data("long".utf8))
             caCache.store(Data("one".utf8), for: "track-a", at: Date())
             caCache.store(Data("two".utf8), for: "track-b", at: Date())
             check("cacheStoresTwo", caCache.retrieve(for: "track-a") != nil && caCache.retrieve(for: "track-b") != nil)
@@ -806,6 +809,15 @@ final class TestRunner {
                                 capturedAt: now.addingTimeInterval(-playedAgo))
             }
             let t0 = Date(timeIntervalSince1970: 1_000_000)
+            // Durations observed in two real word-timed recordings. Exercise
+            // every whole-millisecond phase relative to the playback timer.
+            let tickMs = Int((SyncEngine.tickInterval * 1000).rounded())
+            let fast = [LRCLine(timeMs: 0, text: "first"), LRCLine(timeMs: 241, text: "second"),
+                        LRCLine(timeMs: 467, text: "third")]
+            check("fastCuesSurviveAllTickPhases", (0..<tickMs).allSatisfy { offset in
+                let seen = stride(from: offset, to: 900, by: tickMs).compactMap { SyncEngine.lineIndex(forPositionMs: $0, in: fast) }
+                return Set(seen) == [0, 1, 2]
+            })
 
             // position extrapolation
             let playingAnchor = nowPlayingState(posMs: 10_000, playedAgo: 5, playing: true, at: t0)
@@ -885,6 +897,10 @@ final class TestRunner {
                                                        spotify: spotifyPlaying.with(isPlaying: false),
                                                         pin: .auto)
             check("arbiterBothIdle", bothIdle?.title == "S" && bothIdle?.isPlaying == false)
+            checkEqual("pausedSpotifyKeepsFocus", NowPlayingArbiter.arbitrate(apple: applePlaying.with(isPlaying: false),
+                spotify: spotifyPlaying.with(isPlaying: false), pin: .auto, previousSource: .spotify)?.title, "Sp")
+            check("sameTitleDifferentRecording", !applePlaying.isSameTrack(as: nowPlayingState(posMs: 1, playedAgo: 0,
+                playing: true, at: t0, source: .appleMusic, duration: 103_000)))
             check("arbiterPinnedSpotify", NowPlayingArbiter.arbitrate(apple: applePlaying, spotify: spotifyPlaying, pin: .spotify)?.title == "Sp")
             check("arbiterPinnedMissing", NowPlayingArbiter.arbitrate(apple: nil, spotify: spotifyPlaying, pin: .appleMusic) == nil)
             check("arbiterNoPlayerClearsTrack", NowPlayingArbiter.arbitrate(apple: nil, spotify: nil, pin: .auto) == nil)
@@ -924,6 +940,9 @@ final class TestRunner {
             checkEqual("widgetEntryNextLine", advancing.first?.nextLine, "three")
             checkEqual("widgetEntryPrevious", advancing.first?.previousLines, ["one"])
             checkEqual("widgetEntryFirstDateIsNow", advancing.first?.date, start)
+            let fractional = payload(lines: [SharedLyricLine(timeMs: 29400, text: "boundary")], startedSecondsAgo: 0)
+            checkEqual("widgetBoundaryMatchesEngineClock", WidgetTimelineBuilder.entries(for: fractional, now: start).last?.date,
+                       start.addingTimeInterval(29.4))
             let preRoll = WidgetTimelineBuilder.entries(for: payload(lines: lines, startedSecondsAgo: -0.5), now: start)
             checkEqual("widgetDelaysZeroTimeLyric", preRoll.first?.currentLine, "")
             checkEqual("widgetDelayedStart", preRoll.dropFirst().first?.date, start.addingTimeInterval(0.5))
@@ -933,6 +952,17 @@ final class TestRunner {
             let outro = WidgetTimelineBuilder.entries(for: payload(lines: held, startedSecondsAgo: 13), now: start, includeOutro: true)
             checkEqual("widgetNoOutroResurrection", outro.first?.currentLine, "")
             checkEqual("widgetOutroPrevious", outro.first?.previousLines, ["held note"])
+            let solo = [SharedLyricLine(timeMs: 0, text: "vocal", endMs: 2000), SharedLyricLine(timeMs: 10000, text: "return")]
+            let beforeSolo = WidgetTimelineBuilder.entries(for: payload(lines: solo, startedSecondsAgo: 1), now: start)
+            checkEqual("plannedInstrumentalBreak", beforeSolo.map(\.currentLine), ["vocal", "", "return"])
+            let duringSolo = WidgetTimelineBuilder.entries(for: payload(lines: solo, startedSecondsAgo: 5), now: start)
+            checkEqual("noVocalResurrection", duringSolo.map(\.currentLine), ["", "return"])
+            checkEqual("instrumentalContext", duringSolo.first?.previousLines, ["vocal"])
+            var paused = payload(lines: lines, playing: false)
+            paused.pausedLyricPositionMs = 6500
+            paused.carPlayLines = [SharedLyricLine(timeMs: 5000, text: "first"), SharedLyricLine(timeMs: 6000, text: "second")]
+            checkEqual("pausedHomeKeepsFullLine", WidgetTimelineBuilder.entries(for: paused, now: start).first?.currentLine, "two")
+            checkEqual("pausedWidgetKeepsPage", WidgetTimelineBuilder.entries(for: paused.forCarPlay(), now: start.addingTimeInterval(10)).first?.currentLine, "second")
             checkEqual("widgetEntrySecondDate",
                        advancing.last?.date,
                        Date(timeIntervalSince1970: start.timeIntervalSince1970 + 4))
@@ -990,6 +1020,8 @@ final class TestRunner {
             checkEqual("widgetUnchainedSpan", payload(lines: lines).chainedSpanMs, 30_000)
 
             let chainedEntries = WidgetTimelineBuilder.entries(for: chained, now: start, includeOutro: true)
+            checkEqual("chainedDoesNotHoldFinishedLyric", chainedEntries.first?.currentLine, "")
+            checkEqual("chainedLimitIncludesOutro", WidgetTimelineBuilder.entries(for: chained, now: start, limit: 3, includeOutro: true).count, 3)
             let acrossBoundary = chainedEntries.filter { $0.currentLine.hasPrefix("next-") }
             checkEqual("widgetChainedCrossesBoundary", acrossBoundary.count, 2)
             check("widgetChainedMarksNextTrack", acrossBoundary.allSatisfy { $0.isNextTrack })
@@ -1126,6 +1158,35 @@ final class TestRunner {
             checkEqual("widgetBakeAdvancesLyricsWithoutReload",
                        bake.first(where: { $0.currentLine == "three" })?.date,
                        start.addingTimeInterval(4))
+
+            // Relay-free replay, assuming execution and on-time WidgetKit refills.
+            // Exercise repeated lyrics, timing fractions, solos and timeline caps.
+            let cues = (0..<350).map { i in
+                LyricLine(startMs: 6000 * i + 400, text: "one two three four five six", endMs: 6000 * i + 2000)
+            }
+            let pages = LyricTrack(lines: cues).displayPages(durationMs: 2_100_000)
+            var replay = payload(lines: pages.map { SharedLyricLine($0) }, startedSecondsAgo: 0)
+            replay.durationMs = 2_100_000
+            var clock = start
+            let engine = SyncEngine(now: { clock })
+            engine.setLyrics(pages.map { LRCLine(timeMs: $0.startMs, text: $0.text, endMs: $0.endMs) })
+            engine.apply(NowPlayingState(title: "T", artist: "A", album: nil, durationMs: replay.durationMs,
+                                         positionMs: 0, isPlaying: true, source: .spotify, capturedAt: start))
+            var timeline = WidgetTimelineBuilder.entries(for: replay, now: start, includeOutro: true)
+            var seen = Set<Int>()
+            var mismatches = 0
+            for ms in stride(from: 0, to: replay.durationMs, by: Int(SyncEngine.tickInterval * 1000)) {
+                clock = start.addingTimeInterval(Double(ms) / 1000)
+                engine.tick()
+                if let end = timeline.last, clock >= end.date && !end.isExpired {
+                    timeline = WidgetTimelineBuilder.entries(for: replay, now: clock, includeOutro: true)
+                }
+                let position = engine.positionSubject.value
+                if let i = position?.lineIndex, position?.currentLine != nil { seen.insert(i) }
+                if timeline.last(where: { $0.date <= clock })?.currentLine != (position?.currentLine ?? "") { mismatches += 1 }
+            }
+            checkEqual("replay35MinutesEveryPage", seen.count, pages.count)
+            checkEqual("replay35MinutesWidgetAgreement", mismatches, 0)
         }
 
         // MARK: Lyric layout budget (build 41, revised build 46)
@@ -1514,6 +1575,8 @@ final class TestRunner {
             checkEqual("wordPhraseBeforeBoundary", compactTrack?.line(at: 3299)?.text, "one two three four")
             checkEqual("wordPhraseAtBoundary", compactTrack?.line(at: 3300)?.text, "five six")
             let broken = yaml.replacingOccurrences(of: "start_ms: 3300", with: "start_ms: 100")
+            let overlapping = LyricsFileParser.parse(yaml.replacingOccurrences(of: "end_ms: 5000", with: "end_ms: 6800"))
+            check("overlappingVocalsKeepTiming", overlapping?.hasWordTiming == true && overlapping?.compactPhrases[1].endMs == 6000)
             checkEqual("invalidWordTimingKeepsWholeLine", LyricsFileParser.parse(broken)?.lines.first?.text, "one two three four five six")
             let duplicate = yaml.replacingOccurrences(of: "version: '1.0'", with: "version: '1.0'\nversion: '2.0'")
             check("duplicateYAMLKeyRejected", LyricsFileParser.parse(duplicate) == nil)
@@ -1536,11 +1599,12 @@ final class TestRunner {
                 "Just a regular full lyric line with many words here",
             ])
             check("enhancedLRCHasWordTiming", track?.hasWordTiming == true)
-            checkEqual("widgetUsesRealPhrases", track?.widgetLines, track?.compactPhrases)
+            let widgetPages = track.map { $0.widgetLines(from: $0.displayPages(durationMs: 30000)) } ?? []
+            checkEqual("widgetUsesRealPhrases", Array(widgetPages.prefix(2)), Array(track!.compactPhrases.prefix(2)))
             var payload = SharedWidgetPayload(title: "Demo", artist: "Artist", currentLine: "", isPlaying: true,
                                               progress: 0, status: "playing", trackStartEpochMs: 100000, durationMs: 30000,
                                               lines: track?.lines.map { SharedLyricLine(timeMs: $0.startMs, text: $0.text) } ?? [])
-            payload.carPlayLines = track?.widgetLines.map { SharedLyricLine(timeMs: $0.startMs, text: $0.text) }
+            payload.carPlayLines = widgetPages.map { SharedLyricLine($0) }
             let atPhrase = Date(timeIntervalSince1970: 107)
             checkEqual("carPlayAtRealPhrase", WidgetTimelineBuilder.entries(for: payload.forCarPlay(), now: atPhrase).first?.currentLine, "five six")
             checkEqual("homeStillShowsFullLine", WidgetTimelineBuilder.entries(for: payload, now: atPhrase).first?.currentLine, "One two three four five six")
@@ -1550,10 +1614,10 @@ final class TestRunner {
             checkEqual("partialTimingKeepsPrefix", partial?.compactDisplayLines.first?.text, "Never drop this")
             let dense = LyricTrack(lines: [LyricLine(startMs: 0, text: "full")],
                                    compactPhrases: (0..<100).map { LyricLine(startMs: $0 * 500, text: "part") }, hasWordTiming: true)
-            checkEqual("widgetPreservesCoverage", dense.widgetLines, dense.lines)
+            checkEqual("widgetPreservesCoverage", dense.widgetLines(from: dense.compactPhrases), dense.lines)
             let verses = (0..<40).map { LyricLine(startMs: $0 * 2000, text: "verse \($0)") }
             let phrases = (0..<80).map { LyricLine(startMs: $0 * 1000, text: "word \($0)") }
-            let mixed = LyricTrack(lines: verses, compactPhrases: phrases, hasWordTiming: true).widgetLines
+            let mixed = LyricTrack(lines: verses, compactPhrases: phrases, hasWordTiming: true).widgetLines(from: phrases)
             checkEqual("denseUsesSpareEntries", mixed.count, 76)
             check("denseCoversEveryVerse", Set(verses.map(\.startMs)).isSubset(of: Set(mixed.map(\.startMs))))
             checkEqual("enhancedLRCCompactPhrases", track?.compactDisplayLines.map(\.text), [
@@ -1577,6 +1641,15 @@ final class TestRunner {
                 "Short line",
             ])
             checkEqual("standardLRCCompactNotFakeSplit", stdTrack?.compactDisplayLines, stdTrack?.lines)
+            let pages = stdTrack!.displayPages(durationMs: 15_000)
+            check("compactPagesKeepLineBoundaries", pages.first?.startMs == 4000 && pages.last?.startMs == 10000 && pages.count > 2)
+            checkEqual("compactPagesKeepWords", pages.dropLast().map(\.text).joined(separator: " "), stdTrack?.lines.first?.text)
+            for sample in ["明天会更好我们一起去海边看星星", String(repeating: "👨‍👩‍👧‍👦", count: 18), String(repeating: "W", count: 46)] {
+                let parts = LyricSegmenter.segmentTimedLines([LyricLine(startMs: 10, text: sample, endMs: 3500)])
+                check("compactGraphemes", parts.count > 1 && parts.map(\.text).joined() == sample && parts.allSatisfy { LyricSegmenter.fitsRow($0.text) })
+            }
+            let tight = [LyricLine(startMs: 0, text: "a b c d e f"), LyricLine(startMs: 20, text: "next")]
+            checkEqual("noSyntheticBoundaryPastNextCue", LyricSegmenter.segmentTimedLines(tight), tight)
 
             // Enhanced LRC syllable-timed tags merge syllables cleanly without inserting stray spaces
             let syllableLRC = "[00:01.00]<00:01.00>hel<00:01.20>lo <00:01.50>wor<00:01.70>ld <00:02.00>I <00:02.20>'m <00:02.40>here<00:02.60>!"
@@ -1615,6 +1688,12 @@ final class TestRunner {
             check("retrySameLine", delivery.shouldUpdate(trackKey: "A", lineIndex: 1, isPlaying: true, currentLine: "line"))
             check("noRetryStorm", !delivery.reconcile(trackKey: "A", currentLine: "old", status: "", isPlaying: true, stale: true, now: now))
             check("retryStaleActivity", delivery.reconcile(trackKey: "A", currentLine: "line", status: "", isPlaying: true, stale: true, now: now.addingTimeInterval(4)))
+            delivery.seed(trackKey: "A", lineIndex: 1, isPlaying: false, currentLine: "repeat", nextLine: "next", positionMs: 2000)
+            check("pausedSeekSameLine", delivery.shouldUpdate(trackKey: "A", lineIndex: 1, isPlaying: false, currentLine: "repeat", nextLine: "next", positionMs: 3000))
+            check("retryWrongChorusContext", delivery.reconcile(trackKey: "A", currentLine: "repeat", status: "", isPlaying: false, stale: false, now: now.addingTimeInterval(9), nextLine: "wrong", positionMs: 3000))
+            delivery.seed(trackKey: "A", lineIndex: 1, isPlaying: true, currentLine: "", previousLine: "last")
+            check("outroClearsPreviousContext", delivery.shouldUpdate(trackKey: "A", lineIndex: 1, isPlaying: true, currentLine: ""))
+            check("playingClockDoesNotFlood", !delivery.shouldUpdate(trackKey: "A", lineIndex: 1, isPlaying: true, currentLine: "", positionMs: 5000))
 
             let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
             defer { try? FileManager.default.removeItem(at: dir) }
@@ -1639,6 +1718,10 @@ final class TestRunner {
             check("matcherArtistsMatchDiacritic", TrackMatcher.artistsMatch("ROSÉ, Bruno Mars", "ROSE"))
             check("artistSubstringIsNotAMatch", !TrackMatcher.artistsMatch("ABBA", "ABBA Tribute"))
             check("rejectLiveAgainstStudio", !TrackMatcher.titlesMatch("Song (Live)", "Song"))
+            check("differentLiveRecordings", !TrackMatcher.titlesMatch("Song (Live at A)", "Song - Live at B"))
+            check("differentRemixes", !TrackMatcher.titlesMatch("Song (X Remix)", "Song (Y Remix)"))
+            check("remasterVsStudio", !TrackMatcher.titlesMatch("Song - 2022 Remaster", "Song"))
+            check("albumCacheIsolation", TrackSignature(title: "Song", artist: "A", album: "Live").cacheKey != TrackSignature(title: "Song", artist: "A", album: "Studio").cacheKey)
             check("separateRemixCache", TrackMatcher.signature(title: "Song - Remix", artist: "A", durationMs: 180000) != TrackMatcher.signature(title: "Song", artist: "A", durationMs: 180000))
             check("matcherArtistsMatchAmpersand", TrackMatcher.artistsMatch("Feby Putri, Fiersa Besari", "Feby Putri & Fiersa Besari"))
             check("matcherTitlesMatchHyphen", TrackMatcher.titlesMatch("Hati-Hati di Jalan", "Hati Hati di Jalan"))
@@ -1756,6 +1839,11 @@ final class TestRunner {
                                                   kugou: DelayedProvider(result: parsed, delayMs: 0),
                                                   ytm: DelayedProvider(result: first, delayMs: 5))
             checkEqual("rejectOutOfRangeWordSource", awaitLyrics { try await mismatch.lyrics(for: kSig) }.value, parsed)
+            let complete = LRCParser.parseTrack("[00:01]one\n[01:40]two\n[03:04]three")
+            let excerpt = FallbackLyricsProvider(lrclib: DelayedProvider(result: exact, delayMs: 0),
+                                                  kugou: DelayedProvider(result: complete, delayMs: 20),
+                                                  ytm: DelayedProvider(result: nil, delayMs: 0))
+            checkEqual("wordFragmentCannotReplaceCompleteSong", awaitLyrics { try await excerpt.lyrics(for: kSig) }.value, complete)
         }
 
         // MARK: LyricLine.endMs bounding + SyncEngine instrumental gap clearing
@@ -1808,6 +1896,10 @@ final class TestRunner {
             checkEqual("syncImminentBoundaryNotSkipped", engine.nextBoundaryDelaySeconds(), 0.05)
             engine.setLyricOffsetMs(-2500)
             checkEqual("syncNegativeOffsetIncludesPreRoll", engine.nextBoundaryDelaySeconds(), 1.5)
+            engine.setLyricOffsetMs(0)
+            engine.setLyrics([LRCLine(timeMs: 0, text: "vocal", endMs: 2500), LRCLine(timeMs: 10000, text: "next")])
+            checkEqual("intentWakesForInstrumental", engine.nextBoundaryDelaySeconds(), 1.3)
+            engine.setLyricOffsetMs(-2500)
             engine.setLyrics([LRCLine(timeMs: 0, text: "held", endMs: 12000)])
             check("negativeOffsetDelaysFirstWord", engine.positionSubject.value?.currentLine == nil)
             checkEqual("heldVocalSurvivesSevenSeconds", SyncEngine.position(atMs: 11000, lines: engine.lines, durationMs: 60000, isPlaying: true).currentLine, "held")

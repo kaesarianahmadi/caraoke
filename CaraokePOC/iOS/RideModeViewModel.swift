@@ -3,7 +3,7 @@ import Combine
 import os
 import UIKit
 
-/// Isolated high-frequency playback clock (4 Hz) so progress bars and rolling
+/// Isolated playback clock so progress bars and rolling
 /// timers update smoothly without invalidating full `HomeView` / `LyricsPageView` trees.
 @MainActor
 final class PlaybackClock: ObservableObject {
@@ -54,7 +54,7 @@ final class RideModeViewModel: ObservableObject {
     @Published private(set) var isPlayerPlaying = false
     @Published private(set) var lyricOffsetMs: Int = 0
 
-    /// Isolated 4 Hz clock — observed only by progress bars & rolling time readouts.
+    /// Observed only by progress bars and rolling time readouts.
     let clock = PlaybackClock()
 
     var positionMs: Int { clock.positionMs }
@@ -362,7 +362,7 @@ final class RideModeViewModel: ObservableObject {
 
     func startRide() {
         guard !isOn else {
-            ensureActivity()
+            ensureActivity(explicit: true)
             return
         }
         isOn = true
@@ -370,7 +370,7 @@ final class RideModeViewModel: ObservableObject {
         UserDefaults.standard.set(true, forKey: Self.rideModeKey)
         elapsedMs = 0
         rideModel.start(at: 0)
-        activity.startIdle()
+        activity.startIdle(explicit: true)
         if Self.useSimulatedPlayback {
             startDemoClock()
         } else {
@@ -379,7 +379,7 @@ final class RideModeViewModel: ObservableObject {
         }
     }
 
-    func ensureActivity() {
+    func ensureActivity(explicit: Bool = false) {
         guard isOn else { return }
         if !Self.useSimulatedPlayback {
             if !playbackStarted {
@@ -389,17 +389,17 @@ final class RideModeViewModel: ObservableObject {
                 realPlayback.ensureRunning()
             }
         }
-        seedFromSharedPayload()
         guard !activity.isActive else { return }
-        activity.startIdle()
+        activity.startIdle(explicit: explicit)
     }
 
     func resumeRide() async {
         guard isOn else { return }
+        if !playbackStarted { seedFromSharedPayload() }
         ensureActivity()
         await waitForActivityLifecycle()
         guard isOn, !Task.isCancelled else { return }
-        realPlayback.reconcileActivity()
+        await realPlayback.resumePlayback()
         await activity.flushDelivery()
     }
 
@@ -435,24 +435,28 @@ final class RideModeViewModel: ObservableObject {
         guard trackTitle.isEmpty else { return }
         Task { [weak self] in
             guard let payload = await SharedWidgetStore.read(), !payload.title.isEmpty,
-                  let self, self.isOn, self.trackTitle.isEmpty else { return }
+                  !WidgetTimelineBuilder.isExpired(payload: payload, now: Date()),
+                  let self, self.isOn, self.trackTitle.isEmpty,
+                  self.activeSource == .auto || self.activeSource.rawValue == payload.source else { return }
             self.seed(from: payload)
         }
     }
 
     private func seed(from payload: SharedWidgetPayload) {
-        trackTitle = payload.title
-        trackArtist = payload.artist
-        currentLine = payload.currentLine
-        previousLines = payload.previousLines
-        nextLine = payload.nextLine
-        upcomingLines = payload.upcomingLines
-        clock.update(
-            positionMs: WidgetTimelineBuilder.positionMs(for: payload, now: Date()),
-            durationMs: payload.durationMs > 0 ? payload.durationMs : nil
-        )
-        artworkColorHex = payload.artworkColorHex
-        updateArtwork(data: payload.artworkData, hex: payload.artworkColorHex)
+        guard let entry = WidgetTimelineBuilder.entries(for: payload, now: Date(), limit: 1, includeOutro: true).first else { return }
+        trackTitle = entry.isNextTrack ? payload.nextTitle : payload.title
+        trackArtist = entry.isNextTrack ? payload.nextArtist : payload.artist
+        currentLine = entry.currentLine
+        previousLines = entry.previousLines
+        nextLine = entry.nextLine
+        upcomingLines = entry.upcomingLines
+        let duration = entry.isNextTrack ? payload.nextDurationMs : payload.durationMs
+        let position = payload.isPlaying ? WidgetTimelineBuilder.positionMs(for: payload, now: Date())
+            - (entry.isNextTrack ? payload.nextStartMs : 0) - lyricOffsetMs : Int(payload.progress * Double(duration))
+        clock.update(positionMs: max(0, position), durationMs: duration > 0 ? duration : nil)
+        let cover = payload.cover(forChainedEntry: entry.isNextTrack)
+        artworkColorHex = cover.hex
+        updateArtwork(data: cover.data, hex: cover.hex)
         lyricStatus = LyricStatus(raw: payload.status) ?? .idle
     }
 

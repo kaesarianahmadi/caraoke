@@ -53,8 +53,9 @@ enum WidgetResync {
         let nowMs = Int(playing.capturedAt.timeIntervalSince1970 * 1000)
         let settings = await SharedWidgetStore.readSettings()
 
-        let sameTrack = playing.title == original.title && playing.artist == original.artist && playing.album == original.album
         let durationMs = playing.durationMs ?? 0
+        let sameTrack = playing.title == original.title && playing.artist == original.artist && playing.album == original.album
+            && abs(durationMs - original.durationMs) <= 500
         var payload: SharedWidgetPayload
         if sameTrack, !original.lines.isEmpty {
             payload = original
@@ -90,10 +91,9 @@ enum WidgetResync {
                 artworkColorHex: cover == nil && sameTrack ? original.artworkColorHex : cover?.hex,
                 source: "spotify"
             )
-            if let track, track.widgetLines != track.lines {
-                payload.carPlayLines = track.widgetLines.map {
-                    SharedLyricLine($0)
-                }
+            if let track {
+                let compact = track.widgetLines(from: track.displayPages(durationMs: playing.durationMs))
+                if compact != track.lines { payload.carPlayLines = compact.map { SharedLyricLine($0) } }
             }
         }
         let elapsedMs = playing.isPlaying ? max(0, Int(Date().timeIntervalSince(playing.capturedAt) * 1000)) : 0
@@ -108,6 +108,7 @@ enum WidgetResync {
         payload.nextLine = position.nextLine
         payload.upcomingLines = position.upcomingLines
         payload.isPlaying = playing.isPlaying
+        payload.pausedLyricPositionMs = playing.isPlaying ? nil : position.positionMs
         payload.progress = position.trackProgress
         if !payload.lines.isEmpty {
             payload.status = (playing.isPlaying ? LyricStatus.playing : .paused).rawValue

@@ -39,8 +39,12 @@ enum LyricsFileParser {
         for (index, line) in lines.enumerated() {
             let next = index + 1 < lines.count ? lines[index + 1].start_ms : nil
             guard (0...86_400_000).contains(line.start_ms), next.map({ $0 > line.start_ms }) ?? true,
-                  line.end_ms.map({ end in end >= line.start_ms && end <= 86_400_000 && (next.map { end <= $0 } ?? true) }) ?? true else { return nil }
-            fullLines.append(LyricLine(startMs: line.start_ms, text: line.text, endMs: line.end_ms))
+                  line.end_ms.map({ $0 >= line.start_ms && $0 <= 86_400_000 }) ?? true else { return nil }
+            // Backing vocals can overlap the next verse. Only the active row
+            // changes at that boundary; keep timing for the rest of the song.
+            let end = line.end_ms.flatMap { $0 > line.start_ms ? min($0, next ?? $0) : nil }
+            let full = LyricLine(startMs: line.start_ms, text: line.text, endMs: end)
+            fullLines.append(full)
             let words = line.words ?? []
             let valid = words.count >= 2 && words.count <= 500 &&
                 words.map(\.text).joined() == line.text &&
@@ -50,26 +54,27 @@ enum LyricsFileParser {
                 words.allSatisfy { word in
                     let parts = word.text.split(whereSeparator: { $0.isWhitespace })
                     return parts.count == 1 && word.start_ms >= line.start_ms && word.start_ms <= 86_400_000 &&
-                        (line.end_ms.map { word.start_ms <= $0 } ?? true) &&
+                        (end.map { word.start_ms < $0 } ?? true) &&
                         (next.map { word.start_ms < $0 } ?? true) &&
                         (word.end_ms.map { $0 >= word.start_ms && $0 <= (line.end_ms ?? next ?? 86_400_000) } ?? true)
                 }
             guard valid else {
-                result.append(LyricLine(startMs: line.start_ms, text: line.text, endMs: line.end_ms))
+                result.append(full)
                 continue
             }
             usedWordTiming = true
-            let limit = max(1, maxWords)
+            let cjk = KRCParser.containsCJK(line.text) && !line.text.contains(where: { $0.isWhitespace })
+            let limit = max(1, maxWords) * (cjk ? 2 : 1)
             var chunk = ""
             var chunkStart = line.start_ms
             var chunkEnd: Int? = nil
             var count = 0
             for (i, word) in words.enumerated() {
-                let startsWord = chunk.isEmpty || chunk.last?.isWhitespace == true || word.text.first?.isWhitespace == true
+                let startsWord = cjk || chunk.isEmpty || chunk.last?.isWhitespace == true || word.text.first?.isWhitespace == true
                 // Keep simultaneous words together, even across a phrase boundary.
                 let tiedNext = i + 1 < words.count && words[i + 1].start_ms == word.start_ms
                 if i > 0 && startsWord && word.start_ms > chunkStart && word.start_ms != words[i - 1].start_ms &&
-                    (count >= limit || (tiedNext && count == limit - 1)) {
+                    (count >= limit || (tiedNext && count == limit - 1) || !LyricSegmenter.fitsRow(chunk + word.text)) {
                     result.append(LyricLine(startMs: chunkStart, text: chunk.trimmingCharacters(in: .whitespacesAndNewlines), endMs: chunkEnd))
                     chunk = ""
                     chunkStart = word.start_ms
@@ -79,10 +84,10 @@ enum LyricsFileParser {
                 if chunk.isEmpty { chunkStart = word.start_ms }
                 if startsWord { count += 1 }
                 chunk += word.text
-                chunkEnd = word.end_ms
+                chunkEnd = word.end_ms.flatMap { $0 > word.start_ms ? min($0, next ?? $0) : nil }
             }
             if !chunk.isEmpty {
-                result.append(LyricLine(startMs: chunkStart, text: chunk.trimmingCharacters(in: .whitespacesAndNewlines), endMs: chunkEnd ?? line.end_ms))
+                result.append(LyricLine(startMs: chunkStart, text: chunk.trimmingCharacters(in: .whitespacesAndNewlines), endMs: chunkEnd ?? end))
             }
         }
         guard !fullLines.isEmpty, !result.isEmpty,

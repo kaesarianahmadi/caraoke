@@ -15,27 +15,35 @@ struct ActivityUpdatePolicy {
         var isPlaying: Bool
         var status: String
         var currentLine: String
+        var previousLine: String?
+        var nextLine: String?
+        var pausedPositionMs: Int?
     }
 
     private var last: Snapshot?
     private var lastRepair = Date.distantPast
 
     /// A submitted update can be rejected while locked. Compare against
-    /// ActivityKit's reported content on an intent wake, bounding retries.
+    /// ActivityKit's reported content while the app has runtime, bounding retries.
     mutating func reconcile(trackKey: String, currentLine: String, status: String,
-                            isPlaying: Bool, stale: Bool, now: Date) -> Bool {
-        guard let last, now.timeIntervalSince(lastRepair) >= 3,
-              stale || trackKey != last.trackKey || currentLine != last.currentLine ||
-              status != last.status || isPlaying != last.isPlaying else { return false }
+                            isPlaying: Bool, stale: Bool, now: Date, previousLine: String? = nil,
+                            nextLine: String? = nil, positionMs: Int? = nil) -> Bool {
+        guard let last, now.timeIntervalSince(lastRepair) >= 3 else { return false }
+        let reported = Snapshot(trackKey: trackKey, lineIndex: last.lineIndex, isPlaying: isPlaying,
+                                status: status, currentLine: currentLine, previousLine: previousLine,
+                                nextLine: nextLine, pausedPositionMs: isPlaying ? nil : positionMs)
+        guard stale || reported != last else { return false }
         lastRepair = now
         reset()
         return true
     }
 
     mutating func shouldUpdate(trackKey: String, lineIndex: Int?, isPlaying: Bool,
-                              status: String = "", currentLine: String = "") -> Bool {
+                              status: String = "", currentLine: String = "", previousLine: String? = nil,
+                              nextLine: String? = nil, positionMs: Int? = nil) -> Bool {
         let snapshot = Snapshot(trackKey: trackKey, lineIndex: lineIndex, isPlaying: isPlaying,
-                                status: status, currentLine: currentLine)
+                                status: status, currentLine: currentLine, previousLine: previousLine,
+                                nextLine: nextLine, pausedPositionMs: isPlaying ? nil : positionMs)
         guard snapshot != last else { return false }
         last = snapshot
         return true
@@ -44,9 +52,10 @@ struct ActivityUpdatePolicy {
     /// Call after starting a fresh activity whose initial content already
     /// reflects the given state, or after ending one.
     mutating func seed(trackKey: String, lineIndex: Int?, isPlaying: Bool,
-                       status: String = "", currentLine: String = "") {
-        last = Snapshot(trackKey: trackKey, lineIndex: lineIndex, isPlaying: isPlaying,
-                        status: status, currentLine: currentLine)
+                       status: String = "", currentLine: String = "", previousLine: String? = nil,
+                       nextLine: String? = nil, positionMs: Int? = nil) {
+        _ = shouldUpdate(trackKey: trackKey, lineIndex: lineIndex, isPlaying: isPlaying, status: status,
+                         currentLine: currentLine, previousLine: previousLine, nextLine: nextLine, positionMs: positionMs)
     }
 
     mutating func reset() {

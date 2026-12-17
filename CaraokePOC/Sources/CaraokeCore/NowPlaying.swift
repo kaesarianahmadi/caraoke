@@ -42,7 +42,9 @@ struct NowPlayingState: Equatable, Sendable {
 
     /// Same logical track (ignoring position/playback flags).
     func isSameTrack(as other: NowPlayingState) -> Bool {
-        title == other.title && artist == other.artist && album == other.album && source == other.source
+        guard title == other.title, artist == other.artist, album == other.album, source == other.source else { return false }
+        guard let durationMs, let otherDuration = other.durationMs else { return durationMs == other.durationMs }
+        return abs(durationMs - otherDuration) <= 500
     }
 }
 
@@ -75,6 +77,8 @@ enum SpotifyPlayback: Equatable, Sendable {
 
         let payload = try JSONDecoder().decode(Payload.self, from: data)
         guard let item = payload.item else { return .idle }
+        guard item.duration_ms.map({ (1...86_400_000).contains($0) }) ?? true,
+              (0...(item.duration_ms ?? 86_400_000)).contains(payload.progress_ms ?? 0) else { return .unavailable }
         return .track(NowPlayingState(
             title: item.name,
             artist: item.artists?.first?.name ?? "",

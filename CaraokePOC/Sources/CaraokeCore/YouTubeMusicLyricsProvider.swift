@@ -26,16 +26,17 @@ final class YouTubeMusicLyricsProvider: LyricsRepository {
     }
 
     func lyrics(for track: TrackSignature) async throws -> LyricTrack? {
-        let key = TrackMatcher.signature(title: track.title, artist: track.artist, durationMs: track.durationMs)
+        let key = "ytm|" + track.cacheKey
         if let cache, let entry = cache.retrieve(for: key), cache.isFresh(entry) {
-            if let lines = try? JSONDecoder().decode([LyricLine].self, from: entry.body), !lines.isEmpty {
+            if let lines = try? JSONDecoder().decode([LyricLine].self, from: entry.body), !lines.isEmpty,
+               zip(lines, lines.dropFirst()).allSatisfy({ $0.startMs < $1.startMs }) {
                 return LyricTrack(lines: lines)
             }
         }
 
         guard let videoId = await searchVideoId(for: track) else { return nil }
         guard let browseId = await fetchLyricsBrowseId(for: videoId) else { return nil }
-        guard let lyricTrack = await fetchTimedLyrics(browseId: browseId) else { return nil }
+        guard let lyricTrack = await fetchTimedLyrics(browseId: browseId), lyricTrack.isUsable(durationMs: track.durationMs) else { return nil }
 
         if let cache, let encoded = try? JSONEncoder().encode(lyricTrack.lines) {
             cache.store(encoded, for: key)
@@ -138,11 +139,10 @@ final class YouTubeMusicLyricsProvider: LyricsRepository {
 
                 var durationMs: Int?
                 if let lastText = subRuns?.last?["text"] as? String {
-                    let parts = lastText.split(separator: ":").compactMap { Int($0) }
-                    if parts.count == 2 {
-                        durationMs = (parts[0] * 60 + parts[1]) * 1000
-                    } else if parts.count == 3 {
-                        durationMs = (parts[0] * 3600 + parts[1] * 60 + parts[2]) * 1000
+                    let parts = lastText.split(separator: ":", omittingEmptySubsequences: false)
+                    if (2...3).contains(parts.count), parts.allSatisfy({ !$0.isEmpty && $0.count <= 2 && Int($0).map { $0 >= 0 } == true }),
+                       parts.dropFirst().allSatisfy({ (Int($0) ?? 60) < 60 }) {
+                        durationMs = parts.reduce(0) { $0 * 60 + (Int($1) ?? 0) } * 1000
                     }
                 }
 
@@ -252,9 +252,9 @@ final class YouTubeMusicLyricsProvider: LyricsRepository {
             guard !text.isEmpty else { continue }
             guard let cueRange = cue["cueRange"] as? [String: Any],
                   let startStr = cueRange["startTimeMilliseconds"] as? String,
-                  let startMs = Int(startStr)
+                  let startMs = Int(startStr), (0...86_400_000).contains(startMs)
             else { continue }
-            let endMs = (cueRange["endTimeMilliseconds"] as? String).flatMap(Int.init).flatMap { $0 > startMs ? $0 : nil }
+            let endMs = (cueRange["endTimeMilliseconds"] as? String).flatMap(Int.init).flatMap { $0 > startMs && $0 <= 86_400_000 ? $0 : nil }
             rawLines.append(LyricLine(startMs: startMs, text: text, endMs: endMs))
         }
 

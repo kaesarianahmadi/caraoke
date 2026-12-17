@@ -59,11 +59,14 @@ actor LRCLIBLyricsProvider: LyricsRepository {
     }
 
     func lyrics(for track: TrackSignature) async throws -> LyricTrack? {
-        let signature = TrackMatcher.signature(title: track.title, artist: track.artist, durationMs: track.durationMs)
-        let key = "lrclib|" + signature
+        let key = "lrclib|" + track.cacheKey
 
         let entry = cache.retrieve(for: key)
-        let cached = entry.flatMap { try? Self.parseLyrics(from: $0.body) }
+        let cached = entry.flatMap { entry -> LyricTrack? in
+            guard let response = try? JSONDecoder().decode(TrackResponse.self, from: entry.body), response.matches(track),
+                  let parsed = try? Self.parseLyrics(from: entry.body), parsed.isUsable(durationMs: track.durationMs) else { return nil }
+            return parsed
+        }
         if let entry, cache.isFresh(entry, now: now()), let lyrics = cached {
             return lyrics
         }
@@ -75,7 +78,7 @@ actor LRCLIBLyricsProvider: LyricsRepository {
 
         do {
             var lineOnlyExact: (body: Data, track: LyricTrack)?
-            if let body = try await fetchExact(track), let parsed = try Self.parseLyrics(from: body) {
+            if let body = try await fetchExact(track), let parsed = try Self.parseLyrics(from: body), parsed.isUsable(durationMs: track.durationMs) {
                 if parsed.hasWordTiming {
                     cache.store(body, for: key, at: now())
                     return parsed
@@ -98,7 +101,8 @@ actor LRCLIBLyricsProvider: LyricsRepository {
             } else {
                 searchBody = try await fetchSearch(track, requireWordSync: false)
             }
-            if let searchBody, let parsed = try Self.parseLyrics(from: searchBody) {
+            if let searchBody, let parsed = try Self.parseLyrics(from: searchBody),
+               lineOnlyExact.map({ parsed.isBetter(than: $0.track) }) ?? true {
                 cache.store(searchBody, for: key, at: now())
                 return parsed
             }
@@ -187,18 +191,24 @@ actor LRCLIBLyricsProvider: LyricsRepository {
         var matching = list.filter { $0.matches(track) }
         if let duration = track.durationMs, duration > 0 {
             let seconds = Double(duration) / 1000
-            matching.sort { abs(($0.duration ?? 0) - seconds) < abs(($1.duration ?? 0) - seconds) }
+            matching.sort { lhs, rhs in
+                if let album = track.album?.lowercased() {
+                    let a = lhs.albumName?.lowercased() == album, b = rhs.albumName?.lowercased() == album
+                    if a != b { return a }
+                }
+                return abs((lhs.duration ?? 0) - seconds) < abs((rhs.duration ?? 0) - seconds)
+            }
         }
-        for response in matching where response.hasWordSync == true || response.syncedLyrics?.contains("<") == true {
-            let encoded = try JSONEncoder().encode(response)
-            if let parsed = try Self.parseLyrics(from: encoded), parsed.hasWordTiming { return encoded }
-        }
-        guard !requireWordSync else { return nil }
+        var best: (body: Data, track: LyricTrack)?
         for response in matching {
+            try Task.checkCancellation()
+            if requireWordSync && response.hasWordSync != true && response.syncedLyrics?.contains("<") != true { continue }
             let encoded = try JSONEncoder().encode(response)
-            if try Self.parseLyrics(from: encoded) != nil { return encoded }
+            guard let parsed = try Self.parseLyrics(from: encoded), parsed.isUsable(durationMs: track.durationMs),
+                  !requireWordSync || parsed.hasWordTiming else { continue }
+            if best.map({ parsed.isBetter(than: $0.track) }) ?? true { best = (encoded, parsed) }
         }
-        return nil
+        return best?.body
     }
 
     private func fetchOne(at url: URL, track: TrackSignature) async throws -> Data? {
@@ -238,11 +248,10 @@ actor LRCLIBLyricsProvider: LyricsRepository {
     static func parseLyrics(from body: Data) throws -> LyricTrack? {
         let object = try JSONDecoder().decode(TrackResponse.self, from: body)
         guard !(object.instrumental ?? false) else { return nil }
-        if object.hasWordSync == true, let yaml = object.lyricsfile,
-           let timed = LyricsFileParser.parse(yaml), timed.hasWordTiming || object.syncedLyrics?.isEmpty != false {
-            return timed
-        }
-        guard let synced = object.syncedLyrics, !synced.isEmpty else { return nil }
-        return LRCParser.parseTrack(synced)
+        let synced = object.syncedLyrics.flatMap { LRCParser.parseTrack($0) }
+        guard object.hasWordSync == true, let yaml = object.lyricsfile,
+              let timed = LyricsFileParser.parse(yaml), timed.hasWordTiming || synced == nil else { return synced }
+        if let synced, synced.isBetter(than: timed) { return synced }
+        return timed
     }
 }

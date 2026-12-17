@@ -60,7 +60,9 @@ private struct FamilyAdaptiveTile: View {
     @Environment(\.activityFamily) private var activityFamily
 
     var body: some View {
-        if context.isStale {
+        if context.isStale && activityFamily == .small {
+            tile(status: .stale)
+        } else if context.isStale {
             Button(intent: ResyncWidgetIntent()) {
                 tile(status: .stale).contentShape(Rectangle())
             }
@@ -114,6 +116,7 @@ private struct IslandCompactText: View {
 
     static func text(for state: LyricStatus,
                      context: ActivityViewContext<LyricsActivityAttributes>) -> String {
+        if context.isStale { return "Out of date" }
         switch state {
         case .idle:
             return "Ride Mode"
@@ -158,7 +161,7 @@ private struct IslandCenter: View {
     private var bold: Bool { context.state.boldText ?? true }
 
     var body: some View {
-        switch status(of: context.state) {
+        switch context.isStale ? LyricStatus.expired : status(of: context.state) {
         case .loading:
             VStack(alignment: .leading, spacing: 6) {
                 skeletonBar(fraction: 0.84)
@@ -181,7 +184,7 @@ private struct IslandCenter: View {
             }
             .frame(maxWidth: .infinity, alignment: .leading)
         case .stale, .expired:
-            Text("Ride ended")
+            Text(context.isStale ? "Lyrics out of date" : "Ride ended")
                 .font(.system(size: 16, weight: LyricType.chromeWeight(.bold, boldText: bold)))
                 .foregroundColor(.white.opacity(0.5))
                 .frame(maxWidth: .infinity, alignment: .leading)

@@ -28,13 +28,11 @@ struct CompactLyricsView: View {
             let width = max(1, geometry.size.width - 16)
             let height = max(1, geometry.size.height - 12 - topInset)
             let rowHeight = (status == .playing || status == .paused) ? max(1, (height - 8) / 3) : height
-            let needsRoom = slideTransitions && measuredHeight(activeText, width: width, font: 12) > rowHeight
-            let rows = lyricRows.filter { !needsRoom || $0.slot == 0 }
-            let activeFont = fittedFont(hero: activeText, width: width, height: needsRoom ? height : rowHeight)
+            let rows = lyricRows
+            let font = rows.map { fittedFont(hero: $0.text, width: width, height: rowHeight) }.min() ?? fontSize
             let slide = slideTransitions && !reduceMotion
             ZStack {
                 ForEach(rows) { row in
-                    let font = row.slot == 0 ? activeFont : min(activeFont, fittedFont(hero: row.text, width: width, height: rowHeight))
                     Text(row.text)
                         .font(.system(size: font, weight: bold ? .semibold : .regular))
                         .foregroundStyle(foreground.opacity(row.slot == 0 ? 1 : 0.6))
@@ -68,11 +66,11 @@ struct CompactLyricsView: View {
         case .idle: return "Play a song to see lyrics"
         case .loading: return title.isEmpty ? "Finding lyrics…" : identity
         case .noLyrics: return title.isEmpty ? "No lyrics found" : identity
-        case .stale, .expired: return "Lyrics out of date · Tap to resync"
+        case .stale, .expired: return "Lyrics out of date"
         case .playing, .paused:
             if !currentLine.isEmpty { return currentLine }
             // Instrumental break / outro: keep neighbors visible without flashing title mid-song.
-            return previousLines.isEmpty ? identity : ""
+            return previousLines.isEmpty && !upcomingLines.isEmpty ? title : ""
         }
     }
 
@@ -104,7 +102,7 @@ struct CompactLyricsView: View {
         }
         var high = max(12, fontSize)
         if fits(high) { return high }
-        var low: CGFloat = 1
+        var low: CGFloat = 12
         while high - low > 0.5 {
             let candidate = (low + high) / 2
             if fits(candidate) {

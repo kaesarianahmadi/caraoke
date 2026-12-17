@@ -53,7 +53,7 @@ final class SyncEngine {
     /// geometrically and parks a residual inside the jitter band forever;
     /// with this floor any slew clears in a few reports.
     static let minSlewStepMs = 100
-    static let tickInterval: TimeInterval = 0.25
+    static let tickInterval: TimeInterval = 0.2
 
     var now: () -> Date
     private(set) var anchor: NowPlayingState?
@@ -149,9 +149,20 @@ final class SyncEngine {
                                   maxDelay: TimeInterval = 5.0) -> TimeInterval? {
         guard let anchor, anchor.isPlaying, !lines.isEmpty else { return nil }
         let pos = Self.extrapolatedPositionMs(anchor: anchor, at: now()) + lyricOffsetMs
-        let next = (Self.lineIndex(forPositionMs: pos, in: lines) ?? -1) + 1
-        guard next < lines.count else { return nil }
-        let delta = Double(lines[next].timeMs - pos) / 1000.0
+        let current = Self.lineIndex(forPositionMs: pos, in: lines)
+        let next = (current ?? -1) + 1
+        var boundary = next < lines.count ? lines[next].timeMs : nil
+        if let current {
+            let line = lines[current]
+            if let nextStart = boundary {
+                if let clear = Self.breakStart(end: line.endMs, next: nextStart), clear > pos { boundary = clear }
+            } else {
+                let clear = Self.outroStart(start: line.timeMs, end: line.endMs)
+                boundary = [clear, clear + 3000].first { $0 > pos }
+            }
+        }
+        guard let boundary else { return nil }
+        let delta = Double(boundary - pos) / 1000.0
         return max(minDelay, min(delta, maxDelay))
     }
 
@@ -222,7 +233,7 @@ final class SyncEngine {
         // across guitar solos or interludes.
         if let index, let endMs = lines[index].endMs, index + 1 < lines.count {
             let nextStart = lines[index + 1].timeMs
-            if nextStart - endMs >= 4_000, pos > endMs + 800 {
+            if let clear = breakStart(end: endMs, next: nextStart), pos >= clear {
                 let finishedText = lines[index].text.trimmingCharacters(in: .whitespaces)
                 if !finishedText.isEmpty {
                     previous = Array((previous + [finishedText]).suffix(6))
@@ -274,6 +285,11 @@ final class SyncEngine {
 
     static func outroStart(start: Int, end: Int?) -> Int {
         guard let end, end > start else { return start + 7_000 }
+        return end + 800
+    }
+
+    static func breakStart(end: Int?, next: Int) -> Int? {
+        guard let end, next - end >= 4_000 else { return nil }
         return end + 800
     }
 }

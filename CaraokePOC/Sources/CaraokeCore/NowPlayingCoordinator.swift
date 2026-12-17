@@ -27,7 +27,8 @@ enum NowPlayingArbiter {
     static func arbitrate(
         apple: NowPlayingState?,
         spotify: NowPlayingState?,
-        pin: SourcePin
+        pin: SourcePin,
+        previousSource: MusicSource? = nil
     ) -> NowPlayingState? {
         switch pin {
         case .appleMusic:
@@ -37,6 +38,7 @@ enum NowPlayingArbiter {
         case .auto:
             if let apple, apple.isPlaying { return apple }
             if let spotify, spotify.isPlaying { return spotify }
+            if previousSource == .spotify, let spotify { return spotify }
             return apple ?? spotify
         }
     }
@@ -65,9 +67,9 @@ final class NowPlayingCoordinator {
     ) {
         pinSubject = CurrentValueSubject(pin)
         cancellable = Publishers.CombineLatest3(applePublisher, spotifyPublisher, pinSubject)
-            .map { apple, spotify, pin in
+            .scan(nil as NowPlayingState?) { previous, inputs in
                 NowPlayingArbiter.arbitrate(
-                    apple: apple, spotify: spotify, pin: pin
+                    apple: inputs.0, spotify: inputs.1, pin: inputs.2, previousSource: previous?.source
                 )
             }
             .sink { [subject] state in subject.send(state) }

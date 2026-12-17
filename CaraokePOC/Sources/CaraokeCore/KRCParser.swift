@@ -130,7 +130,7 @@ enum KRCParser {
                 usedWordTiming = true
                 var chunkWords: [TimedWord] = []
                 for word in row.words {
-                    if chunkWords.count == chunkLimit {
+                    if chunkWords.count >= chunkLimit || (!chunkWords.isEmpty && !LyricSegmenter.fitsRow(joinWords(chunkWords.map(\.text) + [word.text], isCJK: row.isCJK))) {
                         appendChunk(chunkWords, isCJK: row.isCJK, to: &compact)
                         chunkWords.removeAll(keepingCapacity: true)
                     }
@@ -321,7 +321,7 @@ enum KRCParser {
         return ["m", "s", "t", "re", "ve", "ll", "d", "n", "em"].contains(suffix)
     }
 
-    private static func containsCJK(_ s: String) -> Bool {
+    static func containsCJK(_ s: String) -> Bool {
         s.unicodeScalars.contains { scalar in
             (0x4E00...0x9FFF).contains(scalar.value)
                 || (0x3040...0x30FF).contains(scalar.value)

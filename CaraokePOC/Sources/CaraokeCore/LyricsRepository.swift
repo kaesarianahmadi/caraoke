@@ -9,6 +9,10 @@ struct TrackSignature: Equatable, Sendable {
     let album: String?
     let durationMs: Int?
 
+    var cacheKey: String {
+        TrackMatcher.signature(title: title, artist: artist, durationMs: durationMs) + "|" + (album ?? "").lowercased()
+    }
+
     init(title: String, artist: String, album: String? = nil, durationMs: Int? = nil) {
         self.title = title
         self.artist = artist

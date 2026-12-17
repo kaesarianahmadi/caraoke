@@ -12,7 +12,7 @@ import os
 final class CaraokeActivityController {
     /// Coalesce rapid changes locally. ActivityKit controls actual delivery.
     /// Track changes and play/pause flips always send immediately.
-    static let minLineUpdateInterval: TimeInterval = 0.25
+    static let minLineUpdateInterval = SyncEngine.tickInterval
 
     private static let log = Logger(subsystem: "com.caraoke.poc", category: "activity")
 
@@ -29,6 +29,8 @@ final class CaraokeActivityController {
     private var pendingContent: LyricsActivityAttributes.ContentState?
     private var lastSentTrackKey: String?
     private var lastSentIsPlaying: Bool?
+    private var nextDeliveryCheck = Date.distantPast
+    private var nextStartAttempt = Date.distantPast
 
     /// Human-readable status for the ride screen. Every path that could
     /// silently prevent the activity from appearing reports here — a no-show
@@ -63,9 +65,13 @@ final class CaraokeActivityController {
     func sync(snapshot: LyricSnapshot) {
         if startSnapshot != nil { startSnapshot = snapshot }
         guard let activity, Self.canReuse(activity), !needsTeardown else { return }
+        // The normal player clock can outlive an intent continuation.
+        if Date() >= nextDeliveryCheck { reconcileDelivery() }
         let key = Self.trackKey(for: snapshot)
         guard policy.shouldUpdate(trackKey: key, lineIndex: snapshot.lineIndex, isPlaying: snapshot.isPlaying,
-                                  status: snapshot.status.rawValue, currentLine: snapshot.currentLine) else { return }
+                                  status: snapshot.status.rawValue, currentLine: snapshot.currentLine,
+                                  previousLine: snapshot.previousLines.last, nextLine: snapshot.nextLine,
+                                  positionMs: snapshot.positionMs) else { return }
 
         let critical = key != lastSentTrackKey || snapshot.isPlaying != lastSentIsPlaying
         lastSentTrackKey = key
@@ -87,12 +93,13 @@ final class CaraokeActivityController {
     /// the user no longer has to play a song BEFORE enabling Ride Mode, and
     /// the tile persists across backgrounding (requesting here happens in the
     /// foreground where Activity.request is allowed).
-    func startIdle() {
+    func startIdle(explicit: Bool = false) {
+        if explicit { nextStartAttempt = .distantPast }
         if let activity {
             if Self.canReuse(activity) { return }
             detach()
         }
-        guard startSnapshot == nil else { return }
+        guard startSnapshot == nil, Date() >= nextStartAttempt else { return }
         startSnapshot = LyricSnapshot(
             title: "Ride Mode",
             artist: "",
@@ -194,6 +201,7 @@ final class CaraokeActivityController {
             onDiagnostic?("Live Activity started (on-device sync)")
             attach(requested, snapshot: snapshot)
         } catch {
+            nextStartAttempt = Date().addingTimeInterval(15)
             Self.log.error("Activity.request failed: \(error.localizedDescription, privacy: .public)")
             onAvailabilityChange?(false, "Couldn’t start the Live Activity. Try switching Live Lyrics off and back on.")
         }
@@ -207,7 +215,8 @@ final class CaraokeActivityController {
         lastSentTrackKey = key
         lastSentIsPlaying = snapshot.isPlaying
         policy.seed(trackKey: key, lineIndex: snapshot.lineIndex, isPlaying: snapshot.isPlaying,
-                    status: snapshot.status.rawValue, currentLine: snapshot.currentLine)
+                    status: snapshot.status.rawValue, currentLine: snapshot.currentLine,
+                    previousLine: snapshot.previousLines.last, nextLine: snapshot.nextLine, positionMs: snapshot.positionMs)
         reportState(activity.activityState)
     }
 
@@ -220,7 +229,10 @@ final class CaraokeActivityController {
             for await state in requested.activityStateUpdates {
                 guard !Task.isCancelled, let self, self.activity?.id == requested.id else { return }
                 self.reportState(state)
+                if state == .stale { self.nextDeliveryCheck = .distantPast }
                 if state == .ended || state == .dismissed {
+                    // Respect user dismissal until another explicit start.
+                    if state == .dismissed { self.nextStartAttempt = .distantFuture }
                     Self.log.warning("activity ended outside the app — reopen Caraoke to restart Ride Mode")
                     self.detach()
                     return
@@ -259,11 +271,13 @@ final class CaraokeActivityController {
 
     func reconcileDelivery() {
         guard let activity, pendingTask == nil, deliveryTask == nil, Self.canReuse(activity) else { return }
+        nextDeliveryCheck = Date().addingTimeInterval(1)
         let content = activity.content.state
         if policy.reconcile(trackKey: "\(content.title)|\(content.artist)", currentLine: content.currentLine,
                             status: content.status ?? "", isPlaying: content.isPlaying,
-                            stale: activity.activityState == .stale, now: Date()) {
-            Self.log.notice("refresh intent retrying stale or mismatched activity")
+                            stale: activity.activityState == .stale, now: Date(), previousLine: content.previousLines?.last,
+                            nextLine: content.nextLine, positionMs: content.positionMs) {
+            Self.log.notice("retrying stale or mismatched activity")
         }
     }
 

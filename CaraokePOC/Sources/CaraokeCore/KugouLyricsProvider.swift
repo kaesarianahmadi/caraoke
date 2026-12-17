@@ -39,10 +39,11 @@ final class KugouLyricsProvider: LyricsRepository {
     }
 
     func lyrics(for track: TrackSignature) async throws -> LyricTrack? {
-        let key = "krc-v2|" + TrackMatcher.signature(title: track.title, artist: track.artist, durationMs: track.durationMs)
+        let key = "krc|" + track.cacheKey
         if let cache, let entry = cache.retrieve(for: key), cache.isFresh(entry),
            let b64 = String(data: entry.body, encoding: .utf8),
-           let parsed = KRCParser.parse(base64Content: b64, title: track.title, artist: track.artist) {
+           let parsed = KRCParser.parse(base64Content: b64, title: track.title, artist: track.artist),
+           parsed.isUsable(durationMs: track.durationMs) {
             return parsed
         }
 
@@ -51,7 +52,8 @@ final class KugouLyricsProvider: LyricsRepository {
         for candidate in matches.prefix(2) {
             try Task.checkCancellation()
             guard let b64 = try await downloadKRC(id: candidate.id, accesskey: candidate.accesskey),
-                  let parsed = KRCParser.parse(base64Content: b64, title: track.title, artist: track.artist) else { continue }
+                  let parsed = KRCParser.parse(base64Content: b64, title: track.title, artist: track.artist),
+                  parsed.isUsable(durationMs: track.durationMs) else { continue }
             guard parsed.hasWordTiming else {
                 if lineOnly == nil { lineOnly = parsed }
                 continue

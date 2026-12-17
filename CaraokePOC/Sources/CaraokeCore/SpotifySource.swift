@@ -163,6 +163,7 @@ final class SpotifySource: NowPlayingSource {
             switch http.statusCode {
             case 200, 204:
                 let playback = try SpotifyPlayback.decode(data, statusCode: http.statusCode, capturedAt: capturedAt)
+                if case .unavailable = playback { return activeInterval() }
                 let state: NowPlayingState?
                 if case .track(let track) = playback { state = track } else { state = nil }
                 publishIfCurrent(generation) {

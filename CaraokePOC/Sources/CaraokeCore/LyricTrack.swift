@@ -26,27 +26,48 @@ struct LyricTrack: Equatable, Sendable {
 
     var durationMs: Int { lines.last?.startMs ?? 0 }
 
-    /// Short timed phrases (target: four words) for compact surfaces (Live Activity,
-    /// Dynamic Island) ONLY when true provider word timestamps exist.
-    /// Line-synced tracks stay untouched — never fabricated with linear splits.
+    func isUsable(durationMs: Int?) -> Bool {
+        let end = durationMs.flatMap { $0 > 0 ? $0 : nil } ?? 86_400_000
+        return !lines.isEmpty && !compactDisplayLines.isEmpty && [lines, compactDisplayLines].allSatisfy { cues in
+            cues.allSatisfy { cue in
+                (0..<end).contains(cue.startMs) && !cue.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty &&
+                    (cue.endMs.map { $0 > cue.startMs && $0 <= 86_400_000 && $0 - end <= 3000 } ?? true)
+            }
+        }
+    }
+
+    /// A short excerpt with word tags must not replace a full recording.
+    func isBetter(than other: Self) -> Bool {
+        let gap = durationMs - other.durationMs
+        if abs(gap) > 30_000, min(durationMs, other.durationMs) * 10 < max(durationMs, other.durationMs) * 7 {
+            return gap > 0
+        }
+        if hasWordTiming != other.hasWordTiming { return hasWordTiming }
+        return false
+    }
+
+    /// Raw provider cues for matching and validation, before display pagination.
     var compactDisplayLines: [LyricLine] {
         hasWordTiming ? compactPhrases : lines
     }
 
-    /// Spend spare timeline entries on the longest lines first. Keep every
-    /// original line covered even when the full phrase list exceeds the budget.
-    var widgetLines: [LyricLine] {
+    func displayPages(durationMs: Int?) -> [LyricLine] {
+        LyricSegmenter.segmentTimedLines(compactDisplayLines, durationMs: durationMs)
+    }
+
+    /// Preserve the original recording's coverage where possible. If a long
+    /// line cannot fit, keep its pages and let the timeline refill at the cap.
+    func widgetLines(from pages: [LyricLine]) -> [LyricLine] {
         let budget = WidgetTimelineBuilder.maxEntries - 4
-        guard hasWordTiming, compactPhrases.count > budget else { return compactDisplayLines }
-        guard lines.count < budget else { return lines }
-        let groups = Dictionary(grouping: compactPhrases) { lineIndex(at: $0.startMs) ?? -1 }
+        guard pages.count > budget else { return pages }
+        let groups = Dictionary(grouping: pages) { lineIndex(at: $0.startMs) ?? -1 }
         var spare = budget - lines.count
         var split = Set<Int>()
         for index in lines.indices.sorted(by: { lines[$0].text.count > lines[$1].text.count }) {
-            guard let phrases = groups[index], phrases.count > 1, phrases.count - 1 <= spare else { continue }
+            guard let phrases = groups[index], phrases.count > 1,
+                  phrases.count - 1 <= spare || !LyricSegmenter.fitsRow(lines[index].text) else { continue }
             split.insert(index)
             spare -= phrases.count - 1
-            if spare == 0 { break }
         }
         return lines.indices.flatMap { split.contains($0) ? (groups[$0] ?? []) : [lines[$0]] }
     }

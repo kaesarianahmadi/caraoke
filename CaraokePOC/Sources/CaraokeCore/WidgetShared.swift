@@ -52,6 +52,7 @@ struct SharedWidgetPayload: Codable, Equatable, Sendable {
     var lines: [SharedLyricLine]
     /// CarPlay may use shorter timed phrases. Home keeps the full lyric lines.
     var carPlayLines: [SharedLyricLine]? = nil
+    var pausedLyricPositionMs: Int? = nil
     var artworkData: Data?
     /// Average colour of the cover as `RRGGBB` — the large widget paints its
     /// background from this so it follows the song.
@@ -307,6 +308,7 @@ enum WidgetTimelineBuilder {
                         now: Date,
                         limit: Int = maxEntries,
                         includeOutro: Bool = false) -> [WidgetTimelineEntry] {
+        guard limit > 0 else { return [] }
         let nowMs = Int(now.timeIntervalSince1970 * 1000)
         guard payload.resyncingUntilMs > nowMs else {
             return contentEntries(for: payload, now: now, limit: limit, includeOutro: includeOutro)
@@ -315,7 +317,7 @@ enum WidgetTimelineBuilder {
         var pulse: [WidgetTimelineEntry] = []
         var cursorMs = nowMs
         var index = 0
-        while cursorMs < endMs, pulse.count < limit {
+        while cursorMs < endMs, pulse.count < limit - 1 {
             let date = Date(timeIntervalSince1970: Double(cursorMs) / 1000)
             pulse.append(staticEntry(payload: payload, now: date,
                                      resyncPulse: index % 2 == 0 ? 1 : resyncPulseLow))
@@ -323,7 +325,7 @@ enum WidgetTimelineBuilder {
             index += 1
         }
         let tail = contentEntries(for: payload,
-                                  now: Date(timeIntervalSince1970: Double(endMs) / 1000),
+                                  now: Date(timeIntervalSince1970: Double(min(cursorMs, endMs)) / 1000),
                                   limit: max(1, limit - pulse.count),
                                   includeOutro: includeOutro)
         return pulse + tail
@@ -341,9 +343,12 @@ enum WidgetTimelineBuilder {
             return [staticEntry(payload: payload, now: now)]
         }
 
-        let startEpoch = Double(payload.trackStartEpochMs) / 1000.0
-        guard startEpoch > 0 else {
+        guard payload.trackStartEpochMs > 0 else {
             return [staticEntry(payload: payload, now: now)]
+        }
+        let origin = Date(timeIntervalSince1970: Double(payload.trackStartEpochMs) / 1000)
+        func scheduled(_ milliseconds: Int) -> Date {
+            origin.addingTimeInterval(Double(milliseconds) / 1000)
         }
         let positionMs = Int((now.timeIntervalSince1970 * 1000).rounded()) - payload.trackStartEpochMs
 
@@ -386,7 +391,7 @@ enum WidgetTimelineBuilder {
         if let nextTrackIndex, nextTrackIndex < end {
             let nextLine = lines[nextTrackIndex]
             if nextLine.timeMs > payload.nextStartMs {
-                let nextStartDate = Date(timeIntervalSince1970: startEpoch + Double(payload.nextStartMs) / 1000.0)
+                let nextStartDate = scheduled(payload.nextStartMs)
                 if nextStartDate > now {
                     let nextUpcoming = Array(lines.dropFirst(nextTrackIndex).prefix(upcomingShown).map(\.text))
                     entries.append(WidgetTimelineEntry(
@@ -406,12 +411,28 @@ enum WidgetTimelineBuilder {
 
         for index in startIndex..<end {
             let line = lines[index]
-            let lineDate = Date(timeIntervalSince1970: startEpoch + Double(line.timeMs) / 1000.0)
+            let lineDate = scheduled(line.timeMs)
             let isNextTrack = nextTrackIndex.map { index >= $0 } ?? false
             let first = isNextTrack ? (nextTrackIndex ?? 0) : 0
             let last = isNextTrack ? lines.count : (nextTrackIndex ?? lines.count)
             let previous = Array(lines[max(first, index - 2)..<index].map(\.text))
             let upcoming = Array(lines[(index + 1)..<last].prefix(upcomingShown).map(\.text))
+            let clear: Int?
+            if index + 1 < last {
+                clear = SyncEngine.breakStart(end: line.endMs, next: lines[index + 1].timeMs)
+            } else if !isNextTrack, nextTrackIndex != nil, includeOutro {
+                clear = SyncEngine.outroStart(start: line.timeMs, end: line.endMs)
+            } else {
+                clear = nil
+            }
+            if let clear, index + 1 < last || clear < payload.nextStartMs {
+                let date = scheduled(clear)
+                entries.append(WidgetTimelineEntry(date: max(now, date), lineIndex: index,
+                    currentLine: "", currentTranslation: nil, previousLines: Array((previous + [line.text]).suffix(2)),
+                    nextLine: upcoming.first, upcomingLines: upcoming,
+                    progress: progressFraction(for: max(positionMs, clear), payload: payload), isNextTrack: isNextTrack))
+                if positionMs >= clear { continue }
+            }
             entries.append(WidgetTimelineEntry(
                 date: max(lineDate, now),
                 lineIndex: index,
@@ -420,7 +441,7 @@ enum WidgetTimelineBuilder {
                 previousLines: previous,
                 nextLine: upcoming.first,
                 upcomingLines: upcoming,
-                progress: progressFraction(for: line.timeMs, payload: payload),
+                progress: progressFraction(for: max(positionMs, line.timeMs), payload: payload),
                 isNextTrack: isNextTrack
             ))
         }
@@ -442,7 +463,7 @@ enum WidgetTimelineBuilder {
                     isNextTrack: nextTrackIndex != nil
                 )]
             } else {
-                let stage1Date = Date(timeIntervalSince1970: startEpoch + Double(hideAt) / 1000.0)
+                let stage1Date = scheduled(hideAt)
                 if positionMs >= hideAt { entries.removeAll() }
                 entries.append(WidgetTimelineEntry(
                     date: max(now, stage1Date),
@@ -455,7 +476,7 @@ enum WidgetTimelineBuilder {
                     progress: progressFraction(for: max(positionMs, hideAt), payload: payload),
                     isNextTrack: nextTrackIndex != nil
                 ))
-                let stage2Date = Date(timeIntervalSince1970: startEpoch + Double(hideAt + 3000) / 1000.0)
+                let stage2Date = scheduled(hideAt + 3000)
                 if stage2Date > now {
                     entries.append(WidgetTimelineEntry(
                         date: stage2Date,
@@ -477,7 +498,7 @@ enum WidgetTimelineBuilder {
             // refilled by the `.after` policy long before this date, and
             // claiming "out of date" mid-song would be a lie.
             let span = max(payload.chainedSpanMs, lastLine.timeMs)
-            let expiredDate = Date(timeIntervalSince1970: startEpoch + Double(span + expiredSlackMs) / 1000.0)
+            let expiredDate = scheduled(span + expiredSlackMs)
             if expiredDate > now {
                 entries.append(WidgetTimelineEntry(
                     date: expiredDate,
@@ -494,7 +515,7 @@ enum WidgetTimelineBuilder {
             }
         }
         entries.sort { $0.date < $1.date }
-        return entries.isEmpty ? [staticEntry(payload: payload, now: now)] : entries
+        return entries.isEmpty ? [staticEntry(payload: payload, now: now)] : Array(entries.prefix(limit))
     }
 
     /// Progress within the *currently playing* song: a chained next song
@@ -536,7 +557,17 @@ enum WidgetTimelineBuilder {
 
     private static func staticEntry(payload: SharedWidgetPayload, now: Date,
                                     resyncPulse: Double = 1) -> WidgetTimelineEntry {
-        WidgetTimelineEntry(
+        if !payload.isPlaying, let position = payload.pausedLyricPositionMs, !payload.lines.isEmpty {
+            let lines = payload.lines.prefix { payload.nextStartMs == 0 || $0.timeMs < payload.nextStartMs }
+            let paused = SyncEngine.position(atMs: position, lines: lines.map {
+                LRCLine(timeMs: $0.timeMs, text: $0.text, translation: $0.translation, endMs: $0.endMs)
+            }, durationMs: payload.durationMs, isPlaying: false)
+            return WidgetTimelineEntry(date: now, lineIndex: paused.lineIndex, currentLine: paused.currentLine ?? "",
+                currentTranslation: paused.currentTranslation, previousLines: paused.previousLines,
+                nextLine: paused.nextLine, upcomingLines: paused.upcomingLines,
+                progress: payload.progress, resyncPulse: resyncPulse)
+        }
+        return WidgetTimelineEntry(
             date: now,
             lineIndex: payload.lines.firstIndex { $0.text == payload.currentLine },
             currentLine: payload.currentLine,

@@ -55,9 +55,12 @@ enum TrackMatcher {
     private static func recordingVersion(_ title: String) -> String {
         let normalized = fold(title).replacingOccurrences(of: " - ", with: "(")
         guard let start = normalized.firstIndex(where: { $0 == "(" || $0 == "[" }) else { return "" }
-        let words = stripPunctuation(String(normalized[start...])).split(whereSeparator: { $0.isWhitespace })
-        return ["live", "acoustic", "remix", "instrumental", "karaoke", "slowed", "sped", "demo", "unplugged"]
-            .filter { words.contains(Substring($0)) }.joined(separator: " ")
+        let markers: Set<String> = ["live", "acoustic", "remix", "mix", "instrumental", "karaoke", "slowed", "sped", "demo", "unplugged", "remaster", "remastered", "edit", "extended", "reverb", "cover", "reprise"]
+        return normalized[start...].split(whereSeparator: { "()[]".contains($0) }).compactMap { part -> String? in
+            let words = collapseWhitespace(stripPunctuation(String(part))).split(separator: " ").map(String.init)
+            guard !markers.isDisjoint(with: words) else { return nil }
+            return words.map { $0 == "remastered" ? "remaster" : $0 }.joined(separator: " ")
+        }.joined(separator: " ")
     }
 
     static func artistsMatch(_ a: String, _ b: String) -> Bool {
@@ -85,7 +88,11 @@ enum TrackMatcher {
             guard let duration = candidate.durationMs else { return false }
             return abs(duration - durationMs) <= 3000
         }
-        return matches.first { $0.hasSyncedLyrics } ?? matches.first
+        return matches.min { lhs, rhs in
+            if lhs.hasSyncedLyrics != rhs.hasSyncedLyrics { return lhs.hasSyncedLyrics }
+            guard let durationMs, let a = lhs.durationMs, let b = rhs.durationMs else { return false }
+            return abs(a - durationMs) < abs(b - durationMs)
+        }
     }
 
     // MARK: - Helpers

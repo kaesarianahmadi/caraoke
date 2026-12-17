@@ -193,7 +193,7 @@ struct CaraokeWidgetProvider: TimelineProvider {
                                              builtAt: now,
                                              anchorMs: payload.trackStartEpochMs,
                                              anchorAgeSec: anchorAge) : nil
-        let covered = !playerOnly && built.contains { $0.lineIndex == payload.lines.count - 1 }
+        let covered = !playerOnly && built.last?.isExpired == true
         if let stamp {
             // Millisecond precision here, not on the tile: this line is what
             // lines a bake up against the app's reload requests.
@@ -213,10 +213,8 @@ struct CaraokeWidgetProvider: TimelineProvider {
                   })
         }
 
-        // "Covered" means this timeline actually reaches the last lyric line —
-        // a chained tail counts, because it is in the same array. Deliberately
-        // not `built.last`: the trailing outro and expired entries sit past the
-        // final line and would make every timeline look complete.
+        // A capped timeline can end on the final lyric before its outro.
+        // Only a baked expiration proves the complete span is covered.
         let policy: TimelineReloadPolicy
         if WidgetTimelineBuilder.isExpired(payload: payload, now: now) {
             // Failed self-repair must not resubmit an already-spent timeline.
