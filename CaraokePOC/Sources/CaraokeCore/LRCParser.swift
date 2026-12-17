@@ -66,7 +66,7 @@ enum LRCParser {
 
     /// Parses standard or Enhanced LRC (`<mm:ss.xx>word`) into a `LyricTrack`
     /// carrying both full lines (for full-screen lyrics) and short timed phrases
-    /// (real inline word timestamps when present, otherwise segmented phrases).
+    /// (real inline word timestamps when present, otherwise full lines).
     /// Also strips non-lyric production credit lines (matching Dynamic Lyrics's
     /// `filtrate` cleanup) when actual lyric lines remain.
     static func parseTrack(_ raw: String, maxWords: Int = 4) -> LyricTrack? {
@@ -97,7 +97,9 @@ enum LRCParser {
             guard !cleaned.isEmpty, !times.isEmpty else { continue }
             let inlineTokens = parseInlineWordTokens(rawText)
             for time in times {
-                rows.append(ParsedRow(timeMs: time, fullText: cleaned, words: inlineTokens))
+                let shift = time - times[0]
+                let words = inlineTokens.map { (timeMs: $0.timeMs + shift, text: $0.text) }
+                rows.append(ParsedRow(timeMs: time, fullText: cleaned, words: words))
             }
         }
         guard !rows.isEmpty else { return nil }
@@ -118,7 +120,7 @@ enum LRCParser {
         var hasWordTiming = false
         let limit = max(1, maxWords)
 
-        for row in filtered {
+        for (index, row) in filtered.enumerated() {
             let fullStart = fullLines.last.map { max($0.startMs + 1, row.timeMs) } ?? row.timeMs
             fullLines.append(LyricLine(startMs: fullStart, text: row.fullText))
 
@@ -129,7 +131,10 @@ enum LRCParser {
             let assembled = KRCParser.assembleTimedWords(from: rawTimedTokens)
             let chunkLimit = assembled.isCJK ? limit * 2 : limit
 
-            if assembled.words.count >= 2 {
+            let nextStart = index + 1 < filtered.count ? filtered[index + 1].timeMs : Int.max
+            if assembled.words.count >= 2, row.words.first?.timeMs == row.timeMs,
+               row.words.allSatisfy({ $0.timeMs < nextStart }),
+               Set(row.words.map(\.timeMs)).count >= 2 {
                 hasWordTiming = true
                 var chunkWords: [KRCParser.TimedWord] = []
                 for word in assembled.words {
@@ -188,7 +193,7 @@ enum LRCParser {
     /// Parses `<mm:ss.xx>token` runs from Enhanced LRC lines preserving raw whitespace
     /// so syllable-timed tags reassemble into natural words without inserting spaces.
     private static func parseInlineWordTokens(_ raw: String) -> [(timeMs: Int, text: String)] {
-        guard raw.contains("<"), raw.contains(">") else { return [] }
+        guard raw.hasPrefix("<"), raw.contains(">") else { return [] }
         var result: [(Int, String)] = []
         var cursor = raw.startIndex
         while cursor < raw.endIndex {
@@ -244,7 +249,7 @@ enum LRCParser {
             fracPart = secondsPart[secondsPart.index(after: dot)...]
             secondsPart = secondsPart[..<dot]
         }
-        guard let seconds = Int(secondsPart), minutes >= 0, (0..<60).contains(seconds) else { return nil }
+        guard let seconds = Int(secondsPart), (0..<1440).contains(minutes), (0..<60).contains(seconds) else { return nil }
 
         var fracMs = 0
         if let frac = fracPart, !frac.isEmpty {
@@ -262,6 +267,6 @@ enum LRCParser {
     private static func offsetValue(_ tag: Substring) -> Int? {
         let lower = tag.lowercased()
         guard lower.hasPrefix("offset:") else { return nil }
-        return Int(lower.dropFirst("offset:".count).trimmingCharacters(in: .whitespaces))
+        return Int32(lower.dropFirst("offset:".count).trimmingCharacters(in: .whitespaces)).map(Int.init)
     }
 }

@@ -392,28 +392,12 @@ final class RideModeViewModel: ObservableObject {
         activity.startIdle()
     }
 
-    struct RefreshPulse {
-        let isOn: Bool
-        let trackKey: String
-        let currentLine: String
-        let isPlaying: Bool
-        let nextBoundaryDelay: TimeInterval?
-    }
-
-    func pulseFromRefreshIntent() -> RefreshPulse {
-        guard isOn else {
-            return RefreshPulse(isOn: false, trackKey: "", currentLine: "", isPlaying: false, nextBoundaryDelay: nil)
-        }
+    func pulseFromRefreshIntent() async -> TimeInterval? {
+        guard isOn else { return nil }
         ensureActivity()
-        let nextDelay = Self.useSimulatedPlayback ? nil : realPlayback.tickForRefreshIntent()
-        let key = trackTitle.isEmpty ? "" : "\(trackTitle)|\(trackArtist)"
-        return RefreshPulse(
-            isOn: isOn,
-            trackKey: key,
-            currentLine: currentLine,
-            isPlaying: isPlaybackActive,
-            nextBoundaryDelay: nextDelay
-        )
+        await waitForActivityLifecycle()
+        guard isOn, !Task.isCancelled else { return nil }
+        return realPlayback.tickForRefreshIntent()
     }
 
     func resyncIfRunning() async {
@@ -428,14 +412,6 @@ final class RideModeViewModel: ObservableObject {
         activity.invalidatePolicy()
         guard isOn, !Self.useSimulatedPlayback else { return }
         realPlayback.refreshAppearanceSettings()
-    }
-
-    func resync() async {
-        startRide()
-        await waitForActivityLifecycle()
-        guard isOn else { return }
-        guard !Self.useSimulatedPlayback else { return }
-        await realPlayback.resync()
     }
 
     func seedFromSharedPayload() {
@@ -464,7 +440,6 @@ final class RideModeViewModel: ObservableObject {
     }
 
     func stopRide() {
-        Task { await SharedWidgetStore.endRefreshSession() }
         activity.endNow()
         guard isOn else { return }
         isOn = false

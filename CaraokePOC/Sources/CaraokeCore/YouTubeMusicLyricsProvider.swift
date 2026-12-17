@@ -73,7 +73,7 @@ final class YouTubeMusicLyricsProvider: LyricsRepository {
               let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any]
         else { return nil }
 
-        let candidates = parseSearchCandidates(from: root)
+        let candidates = parseSearchCandidates(from: root, artist: track.artist)
         guard let match = TrackMatcher.bestMatch(from: candidates.map(\.candidate),
                                                  title: track.title,
                                                  durationMs: track.durationMs),
@@ -88,7 +88,7 @@ final class YouTubeMusicLyricsProvider: LyricsRepository {
         let videoId: String
     }
 
-    private func parseSearchCandidates(from root: [String: Any]) -> [ParsedCandidate] {
+    private func parseSearchCandidates(from root: [String: Any], artist: String) -> [ParsedCandidate] {
         var results: [ParsedCandidate] = []
         guard let contents = root["contents"] as? [String: Any],
               let tabbed = contents["tabbedSearchResultsRenderer"] as? [String: Any],
@@ -131,6 +131,10 @@ final class YouTubeMusicLyricsProvider: LyricsRepository {
 
                 let col1 = cols[1]["musicResponsiveListItemFlexColumnRenderer"] as? [String: Any]
                 let subRuns = (col1?["text"] as? [String: Any])?["runs"] as? [[String: Any]]
+                guard subRuns?.contains(where: { run in
+                    guard let credit = run["text"] as? String else { return false }
+                    return TrackMatcher.artistsMatch(credit, artist)
+                }) == true else { continue }
 
                 var durationMs: Int?
                 if let lastText = subRuns?.last?["text"] as? String {

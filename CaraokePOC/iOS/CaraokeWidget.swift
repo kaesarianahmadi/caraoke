@@ -80,6 +80,7 @@ struct WidgetDebugStamp {
 
 struct CaraokeWidgetProvider: TimelineProvider {
     var playerOnly = false
+    var carPlayLyrics = false
 
     /// Boundary diagnostics. Readable on device with Console.app (or
     /// `log collect --predicate 'subsystem == "com.caraoke.poc"'`), which is
@@ -115,10 +116,11 @@ struct CaraokeWidgetProvider: TimelineProvider {
         Task {
             let settings = await SharedWidgetStore.readSettings()
             let empty = { context.isPreview ? placeholder(in: context) : idleEntry(settings: settings) }
-            guard let payload = await SharedWidgetStore.read(), !payload.title.isEmpty else {
+            guard let stored = await SharedWidgetStore.read(), !stored.title.isEmpty else {
                 completion(empty())
                 return
             }
+            let payload = carPlayLyrics ? stored.forCarPlay() : stored
             let now = Date()
             let entries = playerOnly ? WidgetTimelineBuilder.playerEntries(for: payload, now: now)
                 : WidgetTimelineBuilder.entries(for: payload, now: now, limit: 1)
@@ -174,6 +176,7 @@ struct CaraokeWidgetProvider: TimelineProvider {
     /// leaves the widget a way back to correct lyrics.
     private func timeline(for payload: SharedWidgetPayload,
                           settings: SharedWidgetSettings) -> Timeline<CaraokeWidgetEntry> {
+        let payload = carPlayLyrics ? payload.forCarPlay() : payload
         let now = Date()
         let built = playerOnly
             ? WidgetTimelineBuilder.playerEntries(for: payload, now: now)

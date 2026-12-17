@@ -48,21 +48,30 @@ enum TrackMatcher {
     static func titlesMatch(_ a: String, _ b: String) -> Bool {
         let na = normalizeTitle(a)
         let nb = normalizeTitle(b)
-        return !na.isEmpty && na == nb
+        return !na.isEmpty && na == nb && recordingVersion(a) == recordingVersion(b)
+    }
+
+    // Keep alternate performances out of the studio recording's cache.
+    private static func recordingVersion(_ title: String) -> String {
+        let normalized = fold(title).replacingOccurrences(of: " - ", with: "(")
+        guard let start = normalized.firstIndex(where: { $0 == "(" || $0 == "[" }) else { return "" }
+        let words = stripPunctuation(String(normalized[start...])).split(whereSeparator: { $0.isWhitespace })
+        return ["live", "acoustic", "remix", "instrumental", "karaoke", "slowed", "sped", "demo", "unplugged"]
+            .filter { words.contains(Substring($0)) }.joined(separator: " ")
     }
 
     static func artistsMatch(_ a: String, _ b: String) -> Bool {
         let na = normalizeArtist(a)
         let nb = normalizeArtist(b)
         guard !na.isEmpty, !nb.isEmpty else { return false }
-        return na == nb || na.contains(nb) || nb.contains(na)
+        return na == nb
     }
 
     /// Cache key for a track. Duration is bucketed to 5 s so slightly different
     /// reports of the same track (Apple Music vs Spotify) collide cleanly.
     static func signature(title: String, artist: String, durationMs: Int?) -> String {
         let bucket = durationMs.map { Int((Double($0) / 5000.0).rounded()) } ?? -1
-        return "\(normalizeTitle(title))|\(normalizeArtist(artist))|\(bucket)"
+        return "\(normalizeTitle(title))|\(recordingVersion(title))|\(normalizeArtist(artist))|\(bucket)"
     }
 
     /// Picks the candidate whose normalized title matches and whose duration
@@ -70,9 +79,8 @@ enum TrackMatcher {
     static func bestMatch(from candidates: [LyricsCandidate],
                           title: String,
                           durationMs: Int?) -> LyricsCandidate? {
-        let wantedTitle = normalizeTitle(title)
         let matches = candidates.filter { candidate in
-            guard normalizeTitle(candidate.title ?? "") == wantedTitle else { return false }
+            guard titlesMatch(candidate.title ?? "", title) else { return false }
             guard let durationMs else { return true }
             guard let duration = candidate.durationMs else { return false }
             return abs(duration - durationMs) <= 3000

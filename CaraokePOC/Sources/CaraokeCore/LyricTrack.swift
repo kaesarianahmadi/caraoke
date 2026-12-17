@@ -33,6 +33,12 @@ struct LyricTrack: Equatable, Sendable {
         hasWordTiming ? compactPhrases : lines
     }
 
+    /// Keep the whole song in one WidgetKit timeline whenever possible.
+    /// Reserve one slot for the intro and three for the outro/expiry.
+    var widgetLines: [LyricLine] {
+        compactDisplayLines.count <= WidgetTimelineBuilder.maxEntries - 4 ? compactDisplayLines : lines
+    }
+
     /// Index of the line current at `positionMs`, or nil before the first line
     /// or when the track is empty.
     func lineIndex(at positionMs: Int) -> Int? {

@@ -121,26 +121,12 @@ final class LyricTimingTests: XCTestCase {
         XCTAssertTrue(active.isActive)
         XCTAssertFalse(LiveRefreshState.inactive.isActive)
 
-        let flip = LiveRefreshSchedule.widgetReloadDecision(
-            previousTrackKey: "A|B", previousLine: "1", previousPlaying: true,
-            currentTrackKey: "C|D", currentLine: "1", currentPlaying: true,
-            elapsedSinceLastReload: 0.2
-        )
-        XCTAssertTrue(flip.reload && flip.allSurfaces)
-
-        let lineWait = LiveRefreshSchedule.widgetReloadDecision(
-            previousTrackKey: "A|B", previousLine: "1", previousPlaying: true,
-            currentTrackKey: "A|B", currentLine: "2", currentPlaying: true,
-            elapsedSinceLastReload: 1.0
-        )
-        XCTAssertFalse(lineWait.reload)
-
-        let lineReady = LiveRefreshSchedule.widgetReloadDecision(
-            previousTrackKey: "A|B", previousLine: "1", previousPlaying: true,
-            currentTrackKey: "A|B", currentLine: "2", currentPlaying: true,
-            elapsedSinceLastReload: 4.0
-        )
-        XCTAssertFalse(lineReady.reload)
+        XCTAssertEqual(LiveRefreshSchedule.delay(nextBoundary: 0.1, playing: true), 0.1)
+        XCTAssertEqual(LiveRefreshSchedule.delay(nextBoundary: nil, playing: true), 1)
+        XCTAssertEqual(LiveRefreshSchedule.delay(nextBoundary: 0, playing: true), 0.05)
+        let state = WidgetPlaybackState(trackKey: "A", playing: true, status: "playing")
+        XCTAssertNotEqual(state, WidgetPlaybackState(trackKey: "B", playing: true, status: "playing"))
+        XCTAssertNotEqual(state, WidgetPlaybackState(trackKey: "A", playing: false, status: "paused"))
 
         let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: dir) }
@@ -248,6 +234,8 @@ final class LyricTimingTests: XCTestCase {
         }
         let older = Task { await source.pollOnce() }
         await fulfillment(of: [firstStarted], timeout: 5)
+        _ = await source.pollOnce(automatic: true)
+        XCTAssertTrue(titles.isEmpty)
         _ = await source.pollOnce()
         protocolState.finishFirst()
         _ = await older.value

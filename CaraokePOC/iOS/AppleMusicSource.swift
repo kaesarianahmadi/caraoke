@@ -76,7 +76,7 @@ final class AppleMusicSource: NowPlayingSource {
         case .notDetermined:
             MPMediaLibrary.requestAuthorization { [weak self] status in
                 DispatchQueue.main.async {
-                    guard let self else { return }
+                    guard let self, self.started else { return }
                     if status == .authorized {
                         self.authStatusSubject.send(.authorized)
                         self.beginObserving()
@@ -100,12 +100,14 @@ final class AppleMusicSource: NowPlayingSource {
         observers.forEach(NotificationCenter.default.removeObserver)
         observers = []
         lastSnapshot = nil
+        subject.send(nil)
         lastArtworkKey = nil
         lastArtworkData = nil
         player.endGeneratingPlaybackNotifications()
     }
 
     private func beginObserving() {
+        guard timer == nil else { return }
         player.beginGeneratingPlaybackNotifications()
         let center = NotificationCenter.default
         for name: Notification.Name in [
@@ -143,6 +145,7 @@ final class AppleMusicSource: NowPlayingSource {
     private var lastArtworkData: Data?
 
     private func emit() {
+        guard started else { return }
         guard let item = player.nowPlayingItem else {
             if lastSnapshot != nil {
                 lastSnapshot = nil

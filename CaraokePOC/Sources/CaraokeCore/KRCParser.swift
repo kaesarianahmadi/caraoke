@@ -71,7 +71,7 @@ enum KRCParser {
             guard comps.count == 2,
                   let lineStart = Int(comps[0]),
                   let lineDur = Int(comps[1]),
-                  lineStart >= 0, lineDur >= 0 else { continue }
+                  (0...86_400_000).contains(lineStart), (0...86_400_000).contains(lineDur) else { continue }
 
             let body = String(trimmed[trimmed.index(after: closeBracket)...])
             let tokens = parseWordTokens(body, lineStartMs: lineStart)
@@ -123,7 +123,9 @@ enum KRCParser {
             fullLines.append(LyricLine(startMs: lineStart, text: row.fullText, endMs: lineEnd))
 
             let chunkLimit = row.isCJK ? limit * 2 : limit
-            if row.words.count >= 2 {
+            if row.words.count >= 2,
+               zip(row.words, row.words.dropFirst()).allSatisfy({ $0.startMs < $1.startMs }),
+               row.words.allSatisfy({ $0.startMs < lineEnd }) {
                 usedWordTiming = true
                 var chunkWords: [TimedWord] = []
                 for word in row.words {
@@ -159,7 +161,7 @@ enum KRCParser {
     }
 
     /// Merges raw syllable/character tokens into whole words while preserving natural spacing:
-    /// - Splits multi-word tokens containing internal spaces.
+    /// - Preserves multi-word tokens sharing a single timestamp.
     /// - Re-attaches standalone punctuation (`","`, `"!"`, `"?"`, `"."`) and English
     ///   contraction suffixes (`"'m"`, `"'t"`, `"'s"`, `"'re"`, `"'ve"`, `"'ll"`, `"'d"`)
     ///   to the previous word with zero stray space.
@@ -237,32 +239,10 @@ enum KRCParser {
 
             if leadingSpace { flush() }
 
-            if pieces.count == 1 {
-                if current.isEmpty { currentStart = token.startMs }
-                current.append(pieces[0])
-                currentEnd = token.endMs
-                if trailingSpace { flush() }
-            } else {
-                // Multi-word token (e.g. "in the "): split cleanly across internal spaces.
-                let span = max(1, token.endMs - token.startMs)
-                for (idx, piece) in pieces.enumerated() {
-                    let pieceStart = token.startMs + (span * idx) / pieces.count
-                    let pieceEnd = token.startMs + (span * (idx + 1)) / pieces.count
-                    if idx == 0 {
-                        if current.isEmpty { currentStart = pieceStart }
-                        current.append(piece)
-                        currentEnd = max(currentStart + 1, pieceEnd)
-                        flush()
-                    } else if idx == pieces.count - 1 {
-                        currentStart = pieceStart
-                        current = piece
-                        currentEnd = max(pieceStart + 1, token.endMs)
-                        if trailingSpace { flush() }
-                    } else {
-                        emitWord(piece, start: pieceStart, end: max(pieceStart + 1, pieceEnd))
-                    }
-                }
-            }
+            if current.isEmpty { currentStart = token.startMs }
+            current.append(pieces.joined(separator: " "))
+            currentEnd = token.endMs
+            if trailingSpace { flush() }
         }
         flush()
 
@@ -297,7 +277,7 @@ enum KRCParser {
     private static func parseOffsetTag(_ tag: Substring) -> Int? {
         let lower = tag.lowercased()
         guard lower.hasPrefix("offset:") else { return nil }
-        return Int(tag.dropFirst("offset:".count).trimmingCharacters(in: .whitespaces))
+        return Int32(tag.dropFirst("offset:".count).trimmingCharacters(in: .whitespaces)).map(Int.init)
     }
 
     private static func parseWordTokens(_ body: String, lineStartMs: Int) -> [(startMs: Int, endMs: Int, text: String)] {
@@ -311,7 +291,8 @@ enum KRCParser {
             let afterClose = body.index(after: close)
             let nextOpen = body[afterClose...].firstIndex(of: "<") ?? body.endIndex
             let parts = tag.split(separator: ",")
-            if parts.count >= 2, let offsetMs = Int(parts[0]), let durMs = Int(parts[1]), offsetMs >= 0 {
+            if parts.count >= 2, let offsetMs = Int(parts[0]), let durMs = Int(parts[1]),
+               (0...86_400_000).contains(offsetMs), (0...86_400_000).contains(durMs) {
                 let tokenText = String(body[afterClose..<nextOpen])
                 if !tokenText.isEmpty {
                     let s = lineStartMs + offsetMs

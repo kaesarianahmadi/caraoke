@@ -24,9 +24,9 @@ struct ResyncWidgetIntent: LiveActivityIntent {
             return .result(value: "stopped")
         }
         await AppModel.shared.ride.resyncIfRunning()
-        await SharedWidgetStore.flushWrites()
-        SharedWidgetStore.requestReload(reason: "manual-resync")
+        guard await AppModel.shared.ride.isOn, !Task.isCancelled else { return .result(value: "stopped") }
         let token = await SharedWidgetStore.beginRefreshSession()
+        guard token != 0 else { return .result(value: "stopped") }
         return .result(value: String(token), opensIntent: RefreshLyricsIntent(sessionToken: token))
 #else
         await WidgetResync.run()
@@ -43,7 +43,7 @@ struct PreviousTrackIntent: LiveActivityIntent {
         let outcome = await TransportControl.perform(.previous)
         if case .performed = outcome {
             try? await Task.sleep(for: .milliseconds(450))
-            await syncAfterTransport(reason: "tap-prev")
+            await syncAfterTransport()
         }
         return .result()
     }
@@ -57,7 +57,7 @@ struct PlayPauseIntent: LiveActivityIntent {
         let outcome = await TransportControl.perform(.playPause)
         if case .performed = outcome {
             try? await Task.sleep(for: .milliseconds(250))
-            await syncAfterTransport(reason: "tap-playpause")
+            await syncAfterTransport()
         }
         return .result()
     }
@@ -71,19 +71,17 @@ struct NextTrackIntent: LiveActivityIntent {
         let outcome = await TransportControl.perform(.next)
         if case .performed = outcome {
             try? await Task.sleep(for: .milliseconds(450))
-            await syncAfterTransport(reason: "tap-next")
+            await syncAfterTransport()
         }
         return .result()
     }
 }
 
-private func syncAfterTransport(reason: String) async {
+private func syncAfterTransport() async {
 #if !CARAOKE_WIDGET_EXTENSION
     let isOn = await MainActor.run { AppModel.shared.ride.isOn }
     if isOn {
         await AppModel.shared.ride.resyncIfRunning()
-        await SharedWidgetStore.flushWrites()
-        SharedWidgetStore.requestReload(reason: reason)
         return
     }
 #endif

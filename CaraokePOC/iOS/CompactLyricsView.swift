@@ -6,7 +6,7 @@ import AppKit
 #endif
 
 /// Only the Live Activity and the two lyric CarPlay tiles use this viewport.
-/// Fit wrapped lyrics before adding neighboring rows. Never shrink below 12 pt.
+/// Three fixed slots keep the active lyric centered even at song boundaries.
 struct CompactLyricsView: View {
     let currentLine: String
     let previousLines: [String]
@@ -19,6 +19,7 @@ struct CompactLyricsView: View {
     var boldText: Bool = true
     var topInset: CGFloat = 0
     var slideTransitions = false
+    var lineIndex: Int? = nil
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     private var bold: Bool { boldText }
 
@@ -26,20 +27,29 @@ struct CompactLyricsView: View {
         GeometryReader { geometry in
             let width = max(1, geometry.size.width - 16)
             let height = max(1, geometry.size.height - 12 - topInset)
-            let layout = fittedRows(hero: activeText, width: width, height: height)
-            VStack(spacing: 5) {
-                ForEach(layout.rows) { row in
+            let rowHeight = (status == .playing || status == .paused) ? max(1, (height - 8) / 3) : height
+            let needsRoom = slideTransitions && measuredHeight(activeText, width: width, font: 12) > rowHeight
+            let rows = lyricRows.filter { !needsRoom || $0.slot == 0 }
+            let activeFont = fittedFont(hero: activeText, width: width, height: needsRoom ? height : rowHeight)
+            let slide = slideTransitions && !reduceMotion
+            ZStack {
+                ForEach(rows) { row in
+                    let font = row.slot == 0 ? activeFont : min(activeFont, fittedFont(hero: row.text, width: width, height: rowHeight))
                     Text(row.text)
-                        .font(.system(size: layout.font, weight: bold ? .semibold : .regular))
-                        .foregroundStyle(foreground.opacity(row.opacity))
+                        .font(.system(size: font, weight: bold ? .semibold : .regular))
+                        .foregroundStyle(foreground.opacity(row.slot == 0 ? 1 : 0.6))
                         .multilineTextAlignment(.center)
-                        .lineLimit(row.lineLimit)
+                        .lineLimit(nil)
                         .fixedSize(horizontal: false, vertical: true)
                         .frame(width: width)
-                        .transition(slideTransitions ? .move(edge: .bottom).combined(with: .opacity) : .opacity)
+                        .offset(y: CGFloat(row.slot) * (rowHeight + 4))
+                        .transition(slide ? .push(from: .bottom) : .identity)
                 }
             }
-            .animation(reduceMotion ? nil : .easeInOut(duration: slideTransitions ? 0.35 : 0.2), value: layout.rows)
+            .animation(slide ? .easeInOut(duration: 0.3) : nil, value: rows)
+            .transaction { transaction in
+                if !slide { transaction.disablesAnimations = true; transaction.animation = nil }
+            }
             .frame(width: geometry.size.width, height: max(0, geometry.size.height - topInset), alignment: .center)
             .padding(.top, topInset)
             .mask {
@@ -71,60 +81,30 @@ struct CompactLyricsView: View {
     }
 
     private struct Row: Identifiable, Equatable {
-        let id: String
+        let id: Int
         let text: String
-        let opacity: Double
-        let lineLimit: Int
+        let slot: Int
     }
 
-    private func fittedRows(hero: String, width: CGFloat, height: CGFloat) -> (font: CGFloat, rows: [Row]) {
-        let font = hero.isEmpty ? max(12, fontSize) : fittedFont(hero: hero, width: width, height: height)
-        var rows: [Row] = []
-        var used: CGFloat = 0
-        var lines = 0
-        if !hero.isEmpty {
-            let heroSize = measure(hero, width: width, font: font)
-            let heroLimit = max(1, min(4, Int((height - 2) / heroSize.lineHeight)))
-            rows.append(Row(id: hero, text: hero, opacity: 1, lineLimit: heroLimit))
-            used = heroSize.height
-            lines = max(1, heroSize.lines)
-        }
-        guard status == .playing || status == .paused else { return (font, rows) }
-        func add(_ text: String, opacity: Double, before: Bool = false) {
-            let size = measure(text, width: width, font: font)
-            let amount = size.height + (rows.isEmpty ? 0 : 5)
-            guard lines + size.lines <= 4, used + amount <= height else { return }
-            let row = Row(id: text, text: text, opacity: opacity, lineLimit: size.lines)
-            if before { rows.insert(row, at: 0) } else { rows.append(row) }
-            lines += size.lines
-            used += amount
-        }
-        let upcoming = upcomingLines.filter { !$0.isEmpty }
-        if let next = upcoming.first { add(next, opacity: 0.75) }
-        if let previous = previousLines.last, !previous.isEmpty { add(previous, opacity: 0.6, before: true) }
-        for text in upcoming.dropFirst().prefix(2) {
-            let rowCount = rows.count
-            add(text, opacity: 0.6)
-            if rows.count == rowCount { break }
-        }
-        var seen: [String: Int] = [:]
-        let uniqueRows = rows.map { row in
-            let occurrence = seen[row.id, default: 0]
-            seen[row.id] = occurrence + 1
-            return Row(id: "\(row.id)\u{0}\(occurrence)", text: row.text, opacity: row.opacity, lineLimit: row.lineLimit)
-        }
-        return (font, uniqueRows)
+    private var lyricRows: [Row] {
+        let showContext = status == .playing || status == .paused
+        let index = lineIndex ?? -1
+        return [showContext ? previousLines.last : nil, activeText, showContext ? upcomingLines.first : nil]
+            .enumerated().compactMap { offset, text in
+                guard let text, !text.isEmpty else { return nil }
+                let slot = offset - 1
+                return Row(id: index + slot, text: text, slot: slot)
+            }
     }
 
     /// Bounded search avoids repeatedly measuring in half-point increments.
     private func fittedFont(hero: String, width: CGFloat, height: CGFloat) -> CGFloat {
         func fits(_ font: CGFloat) -> Bool {
-            let size = measure(hero, width: width, font: font)
-            return size.height <= height && size.lines <= 4
+            measuredHeight(hero, width: width, font: font) <= height
         }
         var high = max(12, fontSize)
         if fits(high) { return high }
-        var low: CGFloat = 12
+        var low: CGFloat = 1
         while high - low > 0.5 {
             let candidate = (low + high) / 2
             if fits(candidate) {
@@ -136,16 +116,14 @@ struct CompactLyricsView: View {
         return low
     }
 
-    private func measure(_ text: String, width: CGFloat, font: CGFloat) -> (height: CGFloat, lineHeight: CGFloat, lines: Int) {
+    private func measuredHeight(_ text: String, width: CGFloat, font: CGFloat) -> CGFloat {
 #if canImport(UIKit)
         let face = UIFont.systemFont(ofSize: font, weight: bold ? .semibold : .regular)
-        let lineHeight = face.lineHeight
 #else
         let face = NSFont.systemFont(ofSize: font, weight: bold ? .semibold : .regular)
-        let lineHeight = face.ascender - face.descender + face.leading
 #endif
         let bounds = (text as NSString).boundingRect(with: CGSize(width: width, height: .greatestFiniteMagnitude),
             options: [.usesLineFragmentOrigin, .usesFontLeading], attributes: [.font: face], context: nil)
-        return (ceil(bounds.height) + 2, lineHeight, max(1, Int(ceil(bounds.height / lineHeight))))
+        return ceil(bounds.height) + 2
     }
 }

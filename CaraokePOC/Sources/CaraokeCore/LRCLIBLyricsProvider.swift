@@ -11,7 +11,7 @@ import Foundation
 ///    line-only `/api/get` hit whenever a `hasWordSync` YAML entry exists, or
 ///    rescues `/api/get` 404 / multi-artist / punctuation misses.
 /// 4. network failure → serve stale cache if available.
-final class LRCLIBLyricsProvider: LyricsRepository {
+actor LRCLIBLyricsProvider: LyricsRepository {
 
     struct TrackResponse: Codable, Equatable {
         let id: Int
@@ -24,6 +24,14 @@ final class LRCLIBLyricsProvider: LyricsRepository {
         let syncedLyrics: String?
         let hasWordSync: Bool?
         let lyricsfile: String?
+
+        func matches(_ track: TrackSignature) -> Bool {
+            guard TrackMatcher.titlesMatch(trackName, track.title),
+                  TrackMatcher.artistsMatch(artistName, track.artist) else { return false }
+            guard let ms = track.durationMs, ms > 0 else { return true }
+            guard let duration, duration >= 0 else { return false }
+            return abs(duration * 1000 - Double(ms)) <= 3000
+        }
     }
 
     static let defaultBase = URL(string: "https://lrclib.net")!
@@ -52,7 +60,7 @@ final class LRCLIBLyricsProvider: LyricsRepository {
 
     func lyrics(for track: TrackSignature) async throws -> LyricTrack? {
         let signature = TrackMatcher.signature(title: track.title, artist: track.artist, durationMs: track.durationMs)
-        let key = "timed-v4|" + signature
+        let key = "lrclib|" + signature
 
         if let entry = cache.retrieve(for: key), cache.isFresh(entry, now: now()),
            let lyrics = try Self.parseLyrics(from: entry.body) {
@@ -60,7 +68,7 @@ final class LRCLIBLyricsProvider: LyricsRepository {
         }
 
         if let until = nextAllowedRequestAt, now() < until {
-            if let entry = cache.retrieve(for: key) ?? cache.retrieve(for: "timed-v2|" + signature) ?? cache.retrieve(for: signature) {
+            if let entry = cache.retrieve(for: key) {
                 return try Self.parseLyrics(from: entry.body)
             }
             throw LyricsError.rateLimited(until: until)
@@ -96,13 +104,13 @@ final class LRCLIBLyricsProvider: LyricsRepository {
         } catch let error as LyricsError {
             if case .rateLimited(let until) = error {
                 nextAllowedRequestAt = until
-                if let entry = cache.retrieve(for: key) ?? cache.retrieve(for: "timed-v2|" + signature) ?? cache.retrieve(for: signature) {
+                if let entry = cache.retrieve(for: key) {
                     return try Self.parseLyrics(from: entry.body)
                 }
             }
             throw error
         } catch {
-            if let entry = cache.retrieve(for: key) ?? cache.retrieve(for: "timed-v2|" + signature) ?? cache.retrieve(for: signature) {
+            if let entry = cache.retrieve(for: key) {
                 return try Self.parseLyrics(from: entry.body)
             }
             throw LyricsError.network(error)
@@ -113,11 +121,11 @@ final class LRCLIBLyricsProvider: LyricsRepository {
 
     private func fetchExact(_ track: TrackSignature) async throws -> Data? {
         if let album = track.album, !album.isEmpty,
-           let body = try await fetchOne(at: exactURL(track, album: album)),
+           let body = try await fetchOne(at: exactURL(track, album: album), track: track),
            try Self.parseLyrics(from: body) != nil {
             return body
         }
-        return try await fetchOne(at: exactURL(track, album: nil))
+        return try await fetchOne(at: exactURL(track, album: nil), track: track)
     }
 
     private func exactURL(_ track: TrackSignature, album: String?) -> URL {
@@ -177,16 +185,8 @@ final class LRCLIBLyricsProvider: LyricsRepository {
               let list = try? JSONDecoder().decode([TrackResponse].self, from: data)
         else { return nil }
 
-        let toleranceMs = 3_000
-        let matching = list.filter { response in
-            guard TrackMatcher.titlesMatch(response.trackName, track.title),
-                  TrackMatcher.artistsMatch(response.artistName, track.artist) else { return false }
-            guard let duration = track.durationMs else { return true }
-            guard let seconds = response.duration, seconds.isFinite, seconds >= 0,
-                  seconds <= Double(Int.max / 1000) else { return false }
-            return abs(Int(seconds * 1000) - duration) <= toleranceMs
-        }
-        for response in matching where response.hasWordSync == true {
+        let matching = list.filter { $0.matches(track) }
+        for response in matching where response.hasWordSync == true || response.syncedLyrics?.contains("<") == true {
             let encoded = try JSONEncoder().encode(response)
             if let parsed = try Self.parseLyrics(from: encoded), parsed.hasWordTiming { return encoded }
         }
@@ -198,16 +198,17 @@ final class LRCLIBLyricsProvider: LyricsRepository {
         return nil
     }
 
-    private func fetchOne(at url: URL) async throws -> Data? {
+    private func fetchOne(at url: URL, track: TrackSignature) async throws -> Data? {
         let (data, http) = try await perform(url)
         try Self.checkStatus(http, now: now())
         guard http.statusCode == 200,
-              let object = try? JSONDecoder().decode(TrackResponse.self, from: data)
+              let object = try? JSONDecoder().decode(TrackResponse.self, from: data), object.matches(track)
         else { return nil }
         return try JSONEncoder().encode(object)
     }
 
     private func perform(_ url: URL) async throws -> (Data, HTTPURLResponse) {
+        try Task.checkCancellation()
         var request = URLRequest(url: url)
         request.timeoutInterval = timeout
         request.setValue(userAgent, forHTTPHeaderField: "User-Agent")

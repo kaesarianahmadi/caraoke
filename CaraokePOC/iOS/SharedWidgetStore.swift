@@ -72,7 +72,6 @@ enum SharedWidgetStore {
         case hybrid = "CaraokeHybridWidget"
 
         static let lyricSurfaces: Set<Self> = [.home, .lyrics, .hybrid]
-        static let carPlayLyricSurfaces: Set<Self> = [.lyrics, .hybrid]
     }
     private static let group = "group.app.caraoke.ios"
     private static let fileQueue = DispatchQueue(label: "app.caraoke.widget-files", qos: .userInitiated)
@@ -153,11 +152,11 @@ enum SharedWidgetStore {
     /// Generates and persists a fresh non-zero session token, superseding any
     /// previous `RefreshLyricsIntent` chain cleanly.
     static func beginRefreshSession() async -> Int {
-        let token = Int.random(in: 1...Int.max)
-        await onFileQueue(fallback: ()) { files in
+        let token = Int.random(in: 1...Int(Int32.max))
+        return await onFileQueue(fallback: 0) { files in
             try files.writeRefreshState(LiveRefreshState(sessionToken: token))
+            return token
         }
-        return token
     }
 
     /// Invalidates any active `RefreshLyricsIntent` chain (`sessionToken = 0`).

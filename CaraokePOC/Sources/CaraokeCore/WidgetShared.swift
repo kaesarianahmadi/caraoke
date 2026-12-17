@@ -43,6 +43,8 @@ struct SharedWidgetPayload: Codable, Equatable, Sendable {
     var trackStartEpochMs: Int
     var durationMs: Int
     var lines: [SharedLyricLine]
+    /// CarPlay may use shorter timed phrases. Home keeps the full lyric lines.
+    var carPlayLines: [SharedLyricLine]? = nil
     var artworkData: Data?
     /// Average colour of the cover as `RRGGBB` — the large widget paints its
     /// background from this so it follows the song.
@@ -127,6 +129,13 @@ struct SharedWidgetPayload: Codable, Equatable, Sendable {
     /// Total span `lines` covers: one song, or two when the next one is chained.
     var chainedSpanMs: Int {
         nextStartMs > 0 && nextDurationMs > 0 ? nextStartMs + nextDurationMs : durationMs
+    }
+
+    func forCarPlay() -> Self {
+        guard let carPlayLines, !carPlayLines.isEmpty else { return self }
+        var result = self
+        result.lines = carPlayLines
+        return result
     }
 
     func hasSamePlayerTimeline(as other: Self) -> Bool {

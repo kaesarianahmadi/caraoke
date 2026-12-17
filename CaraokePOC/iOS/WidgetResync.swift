@@ -90,6 +90,11 @@ enum WidgetResync {
                 artworkColorHex: cover == nil && sameTrack ? original.artworkColorHex : cover?.hex,
                 source: "spotify"
             )
+            if let track, track.widgetLines != track.lines {
+                payload.carPlayLines = track.widgetLines.map {
+                    SharedLyricLine(timeMs: $0.startMs, text: $0.text, translation: $0.translation)
+                }
+            }
         }
         let elapsedMs = playing.isPlaying ? max(0, Int(Date().timeIntervalSince(playing.capturedAt) * 1000)) : 0
         let position = SyncEngine.position(

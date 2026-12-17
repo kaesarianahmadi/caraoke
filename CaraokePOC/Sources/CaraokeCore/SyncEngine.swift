@@ -86,9 +86,11 @@ final class SyncEngine {
         defer { tick() }
         guard let new = state else {
             anchor = nil
+            lines = []
             return
         }
         if let current = anchor {
+            if !current.isSameTrack(as: new) { lines = [] }
             if current.isSameTrack(as: new),
                current.isPlaying == new.isPlaying,
                new.isPlaying {
@@ -143,12 +145,13 @@ final class SyncEngine {
 
     /// Seconds until the next timed lyric/phrase boundary in memory, or `nil`
     /// when idle, paused, or past the final line.
-    func nextBoundaryDelaySeconds(minDelay: TimeInterval = 0.25,
+    func nextBoundaryDelaySeconds(minDelay: TimeInterval = 0.05,
                                   maxDelay: TimeInterval = 5.0) -> TimeInterval? {
         guard let anchor, anchor.isPlaying, !lines.isEmpty else { return nil }
-        let pos = max(0, Self.extrapolatedPositionMs(anchor: anchor, at: now()) + lyricOffsetMs)
-        guard let next = lines.first(where: { $0.timeMs > pos + 50 }) else { return nil }
-        let delta = Double(next.timeMs - pos) / 1000.0
+        let pos = Self.extrapolatedPositionMs(anchor: anchor, at: now()) + lyricOffsetMs
+        let next = (Self.lineIndex(forPositionMs: pos, in: lines) ?? -1) + 1
+        guard next < lines.count else { return nil }
+        let delta = Double(lines[next].timeMs - pos) / 1000.0
         return max(minDelay, min(delta, maxDelay))
     }
 

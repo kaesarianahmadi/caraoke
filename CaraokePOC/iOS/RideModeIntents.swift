@@ -18,7 +18,9 @@ struct StartRideModeIntent: LiveActivityIntent {
 
     func perform() async throws -> IntentResultContainer<String, Never, Never, Never> {
         await AppModel.shared.startRideSession()
+        guard await AppModel.shared.ride.isOn, !Task.isCancelled else { return .result(value: "stopped") }
         let token = await SharedWidgetStore.beginRefreshSession()
+        guard token != 0 else { return .result(value: "stopped") }
         return .result(value: String(token), opensIntent: RefreshLyricsIntent(sessionToken: token))
     }
 }
@@ -30,7 +32,6 @@ struct StopRideModeIntent: LiveActivityIntent {
     )
 
     func perform() async throws -> some IntentResult {
-        await SharedWidgetStore.endRefreshSession()
         await AppModel.shared.stopRideSession()
         return .result()
     }

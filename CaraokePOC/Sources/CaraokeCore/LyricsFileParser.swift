@@ -30,7 +30,7 @@ enum LyricsFileParser {
               let node = try? Yams.compose(yaml: yaml),
               validNode(node, depth: 0),
               let document = try? YAMLDecoder().decode(Document.self, from: node),
-              document.version == "1.0", document.metadata.offset_ms == nil,
+              document.version == "1.0", (document.metadata.offset_ms ?? 0) == 0,
               document.metadata.instrumental != true, let lines = document.lines,
               !lines.isEmpty, lines.count <= 2000 else { return nil }
         var fullLines: [LyricLine] = []
@@ -42,7 +42,7 @@ enum LyricsFileParser {
                   line.end_ms.map({ end in end >= line.start_ms && (next.map { end <= $0 } ?? true) }) ?? true else { return nil }
             fullLines.append(LyricLine(startMs: line.start_ms, text: line.text, endMs: line.end_ms))
             let words = line.words ?? []
-            let valid = !words.isEmpty && words.count <= 500 &&
+            let valid = words.count >= 2 && words.count <= 500 &&
                 words.map(\.text).joined() == line.text &&
                 words[0].start_ms == line.start_ms &&
                 zip(words, words.dropFirst()).allSatisfy { $0.start_ms < $1.start_ms } &&
@@ -64,7 +64,7 @@ enum LyricsFileParser {
             var chunkEnd: Int? = nil
             var count = 0
             for word in words {
-                let startsWord = chunk.isEmpty || chunk.last?.isWhitespace == true
+                let startsWord = chunk.isEmpty || chunk.last?.isWhitespace == true || word.text.first?.isWhitespace == true
                 if startsWord && count == limit {
                     result.append(LyricLine(startMs: chunkStart, text: chunk.trimmingCharacters(in: .whitespacesAndNewlines), endMs: chunkEnd))
                     chunk = ""

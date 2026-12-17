@@ -250,7 +250,7 @@ private struct CaraokeCarPlayLyricsWidgetView: View {
                 previousLines: entry.previousLines, upcomingLines: entry.upcomingLines,
                 title: entry.title, artist: entry.artist, status: entry.status,
                 fontSize: 15, foreground: foreground, boldText: entry.settings.boldText,
-                topInset: entry.status == .expired ? 30 : 0, slideTransitions: true))
+                topInset: entry.status == .expired ? 30 : 0, slideTransitions: true, lineIndex: entry.lineIndex))
     }
 }
 
@@ -276,7 +276,7 @@ private struct CaraokeCarPlayHybridWidgetView: View {
                     previousLines: entry.previousLines, upcomingLines: entry.upcomingLines,
                     title: entry.title, artist: entry.artist, status: entry.status,
                     fontSize: 15, foreground: fg, boldText: entry.settings.boldText,
-                    topInset: entry.status == .expired ? 30 : 0, slideTransitions: true))
+                    topInset: entry.status == .expired ? 30 : 0, slideTransitions: true, lineIndex: entry.lineIndex))
             .frame(maxHeight: .infinity)
             .layoutPriority(1)
             CaraokeCarPlayProgress(progress: entry.progress, tint: fg)
@@ -332,7 +332,7 @@ struct CaraokeLyricsWidget: Widget {
     let kind = SharedWidgetStore.Kind.lyrics.rawValue
 
     var body: some WidgetConfiguration {
-        StaticConfiguration(kind: kind, provider: CaraokeWidgetProvider()) { entry in
+        StaticConfiguration(kind: kind, provider: CaraokeWidgetProvider(carPlayLyrics: true)) { entry in
             CaraokeCarPlayChrome(entry: entry) { CaraokeCarPlayLyricsWidgetView(entry: entry) }
         }
         .configurationDisplayName("Caraoke CarPlay Lyrics")
@@ -349,7 +349,7 @@ struct CaraokeHybridWidget: Widget {
     let kind = SharedWidgetStore.Kind.hybrid.rawValue
 
     var body: some WidgetConfiguration {
-        StaticConfiguration(kind: kind, provider: CaraokeWidgetProvider()) { entry in
+        StaticConfiguration(kind: kind, provider: CaraokeWidgetProvider(carPlayLyrics: true)) { entry in
             CaraokeCarPlayChrome(entry: entry) { CaraokeCarPlayHybridWidgetView(entry: entry) }
         }
         .configurationDisplayName("Caraoke Hybrid")

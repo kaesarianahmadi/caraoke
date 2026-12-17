@@ -244,6 +244,16 @@ final class CaraokeActivityController {
         policy.reset()
     }
 
+    func reconcileDelivery() {
+        guard let activity, pendingTask == nil, Self.canReuse(activity) else { return }
+        let content = activity.content.state
+        if policy.reconcile(trackKey: "\(content.title)|\(content.artist)", currentLine: content.currentLine,
+                            status: content.status ?? "", isPlaying: content.isPlaying,
+                            stale: activity.activityState == .stale, now: Date()) {
+            Self.log.notice("refresh intent retrying stale or mismatched activity")
+        }
+    }
+
     private func detach() {
         stateWatcher?.cancel()
         stateWatcher = nil

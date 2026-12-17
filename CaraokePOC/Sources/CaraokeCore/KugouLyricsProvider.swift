@@ -83,13 +83,9 @@ final class KugouLyricsProvider: LyricsRepository {
             return nil
         }
 
-        let wantTitle = TrackMatcher.normalizeTitle(track.title)
         let matched = candidates.filter { cand in
-            let candTitle = TrackMatcher.normalizeTitle(cand.song ?? "")
-            guard !candTitle.isEmpty, candTitle == wantTitle else { return false }
-            if let singer = cand.singer, !singer.trimmingCharacters(in: .whitespaces).isEmpty {
-                guard TrackMatcher.artistsMatch(singer, track.artist) else { return false }
-            }
+            guard TrackMatcher.titlesMatch(cand.song ?? "", track.title) else { return false }
+            guard let singer = cand.singer, TrackMatcher.artistsMatch(singer, track.artist) else { return false }
             if let wantedDur = track.durationMs, wantedDur > 0 {
                 guard let candDur = cand.duration, candDur > 0 else { return false }
                 return abs(candDur - wantedDur) <= 3_000

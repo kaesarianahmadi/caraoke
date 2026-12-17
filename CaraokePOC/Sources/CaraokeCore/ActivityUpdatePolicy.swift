@@ -18,6 +18,19 @@ struct ActivityUpdatePolicy {
     }
 
     private var last: Snapshot?
+    private var lastRepair = Date.distantPast
+
+    /// A submitted update can be rejected while locked. Compare against
+    /// ActivityKit's reported content on an intent wake, bounding retries.
+    mutating func reconcile(trackKey: String, currentLine: String, status: String,
+                            isPlaying: Bool, stale: Bool, now: Date) -> Bool {
+        guard let last, now.timeIntervalSince(lastRepair) >= 3,
+              stale || trackKey != last.trackKey || currentLine != last.currentLine ||
+              status != last.status || isPlaying != last.isPlaying else { return false }
+        lastRepair = now
+        reset()
+        return true
+    }
 
     mutating func shouldUpdate(trackKey: String, lineIndex: Int?, isPlaying: Bool,
                               status: String = "", currentLine: String = "") -> Bool {
