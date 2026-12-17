@@ -7,7 +7,7 @@ import Foundation
 /// in milliseconds it answers which line is current and which is next.
 struct LyricTrack: Equatable, Sendable {
     let lines: [LyricLine]
-    /// Short timed phrases (`maxWords: 4–6`) for narrow surfaces (Dynamic Island, CarPlay).
+    /// Short timed phrases for narrow surfaces (Dynamic Island, CarPlay).
     let compactPhrases: [LyricLine]
     let hasWordTiming: Bool
 
@@ -26,17 +26,29 @@ struct LyricTrack: Equatable, Sendable {
 
     var durationMs: Int { lines.last?.startMs ?? 0 }
 
-    /// Short timed phrases (≤ 4 words) for compact surfaces (Live Activity,
+    /// Short timed phrases (target: four words) for compact surfaces (Live Activity,
     /// Dynamic Island) ONLY when true provider word timestamps exist.
     /// Line-synced tracks stay untouched — never fabricated with linear splits.
     var compactDisplayLines: [LyricLine] {
         hasWordTiming ? compactPhrases : lines
     }
 
-    /// Keep the whole song in one WidgetKit timeline whenever possible.
-    /// Reserve one slot for the intro and three for the outro/expiry.
+    /// Spend spare timeline entries on the longest lines first. Keep every
+    /// original line covered even when the full phrase list exceeds the budget.
     var widgetLines: [LyricLine] {
-        compactDisplayLines.count <= WidgetTimelineBuilder.maxEntries - 4 ? compactDisplayLines : lines
+        let budget = WidgetTimelineBuilder.maxEntries - 4
+        guard hasWordTiming, compactPhrases.count > budget else { return compactDisplayLines }
+        guard lines.count < budget else { return lines }
+        let groups = Dictionary(grouping: compactPhrases) { lineIndex(at: $0.startMs) ?? -1 }
+        var spare = budget - lines.count
+        var split = Set<Int>()
+        for index in lines.indices.sorted(by: { lines[$0].text.count > lines[$1].text.count }) {
+            guard let phrases = groups[index], phrases.count > 1, phrases.count - 1 <= spare else { continue }
+            split.insert(index)
+            spare -= phrases.count - 1
+            if spare == 0 { break }
+        }
+        return lines.indices.flatMap { split.contains($0) ? (groups[$0] ?? []) : [lines[$0]] }
     }
 
     /// Index of the line current at `positionMs`, or nil before the first line

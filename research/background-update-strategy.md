@@ -1,4 +1,14 @@
-> Historical strategy: current source includes a relay and an inaudible audio keeper despite the earlier policy decision below. The keeper's App Review eligibility and actual locked-device behavior remain unresolved.
+> Historical strategy. Build 4 introduced relay delivery; build 96 removed it. The on-device audio keeper remains. Its App Review eligibility and locked-device reliability are unresolved.
+
+## Build 98 re-audit — 2026-12-18
+
+Build 95 (`6dd548c`) sent the current song's line schedule and activity token to a Cloudflare Worker. Its alarms continued to send priority-10 APNs updates while local updates were denied. The phone still had to register each new song, seek and playback-state change. The Worker did not advance WidgetKit timelines or retrieve word timestamps.
+
+The Nov 26 device archive, 19:00–19:32 WIB, contains 327 audio-only denials and four non-audio permissions for Caraoke's process. For the same Live Activity, `liveactivitiesd` recorded 246 push updates and 180 budget warnings. A push update was logged at 19:31:48 even with a negative budget. These counts measure daemon events, not displayed frames or a universal hourly quota. A relay request timed out at 19:11:56.
+
+Build 96 (`6986380`) removed both the push-token request and off-device schedule. The local path needs iOS runtime and permission to deliver each ActivityKit update. Dynamic Lyrics research found intent continuations and push-to-start support; it does not establish indefinite server-free operation. A stale state or a saved session token cannot wake suspended code. No Build 98 device trace was available to isolate the exact failure.
+
+Release check: on a locked phone run Spotify and Apple Music separately for at least 35 minutes, including a natural track change, seek, pause/resume, a network interruption and repeated Ride Mode stop/start. Record intent entries and cancellations, ActivityKit permissions, widget timeline requests and actual displayed transitions against audio. Count manual interventions. A successful submission alone does not establish delivery.
 
 # Background Lyric Updates — Strategy Spike (Phase A Step 3)
 

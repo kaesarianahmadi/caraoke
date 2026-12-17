@@ -13,11 +13,18 @@ struct SharedLyricLine: Codable, Hashable, Sendable {
     var text: String
     /// Optional translation of this line (only some providers supply one).
     var translation: String?
+    var endMs: Int?
 
-    init(timeMs: Int, text: String, translation: String? = nil) {
+    init(timeMs: Int, text: String, translation: String? = nil, endMs: Int? = nil) {
         self.timeMs = timeMs
         self.text = text
         self.translation = translation
+        self.endMs = endMs
+    }
+
+    init(_ line: LyricLine, offset: Int = 0) {
+        self.init(timeMs: line.startMs + offset, text: line.text, translation: line.translation,
+                  endMs: line.endMs.map { $0 + offset })
     }
 }
 
@@ -338,7 +345,7 @@ enum WidgetTimelineBuilder {
         guard startEpoch > 0 else {
             return [staticEntry(payload: payload, now: now)]
         }
-        let positionMs = max(0, Int((now.timeIntervalSince1970 - startEpoch) * 1000.0))
+        let positionMs = Int((now.timeIntervalSince1970 * 1000).rounded()) - payload.trackStartEpochMs
 
         // No span cap: the lines the payload carries are baked from here to
         // the end, whatever `chainedSpanMs` claims. A too-small span used to
@@ -421,7 +428,8 @@ enum WidgetTimelineBuilder {
         // Outro entries: after the final lyric line, shift it up into previous,
         // then clear all lines so the widget smoothly scrolls off and disappears.
         if includeOutro, end == lines.count, let lastLine = lines.last {
-            if positionMs >= lastLine.timeMs + 10_000 {
+            let hideAt = SyncEngine.outroStart(start: lastLine.timeMs, end: lastLine.endMs)
+            if positionMs >= hideAt + 3_000 {
                 entries = [WidgetTimelineEntry(
                     date: now,
                     lineIndex: lines.count + 1,
@@ -434,21 +442,20 @@ enum WidgetTimelineBuilder {
                     isNextTrack: nextTrackIndex != nil
                 )]
             } else {
-                let stage1Date = Date(timeIntervalSince1970: startEpoch + Double(lastLine.timeMs + 7000) / 1000.0)
-                if stage1Date > now {
-                    entries.append(WidgetTimelineEntry(
-                        date: stage1Date,
-                        lineIndex: lines.count,
-                        currentLine: "",
-                        currentTranslation: nil,
-                        previousLines: [lastLine.text],
-                        nextLine: nil,
-                        upcomingLines: [],
-                        progress: progressFraction(for: lastLine.timeMs + 7000, payload: payload),
-                        isNextTrack: nextTrackIndex != nil
-                    ))
-                }
-                let stage2Date = Date(timeIntervalSince1970: startEpoch + Double(lastLine.timeMs + 10000) / 1000.0)
+                let stage1Date = Date(timeIntervalSince1970: startEpoch + Double(hideAt) / 1000.0)
+                if positionMs >= hideAt { entries.removeAll() }
+                entries.append(WidgetTimelineEntry(
+                    date: max(now, stage1Date),
+                    lineIndex: lines.count,
+                    currentLine: "",
+                    currentTranslation: nil,
+                    previousLines: [lastLine.text],
+                    nextLine: nil,
+                    upcomingLines: [],
+                    progress: progressFraction(for: max(positionMs, hideAt), payload: payload),
+                    isNextTrack: nextTrackIndex != nil
+                ))
+                let stage2Date = Date(timeIntervalSince1970: startEpoch + Double(hideAt + 3000) / 1000.0)
                 if stage2Date > now {
                     entries.append(WidgetTimelineEntry(
                         date: stage2Date,
@@ -498,7 +505,7 @@ enum WidgetTimelineBuilder {
             return min(1.0, Double(timeMs - payload.nextStartMs) / Double(payload.nextDurationMs))
         }
         guard payload.durationMs > 0 else { return 0 }
-        return min(1.0, Double(timeMs) / Double(payload.durationMs))
+        return min(1.0, Double(max(0, timeMs)) / Double(payload.durationMs))
     }
 
     /// True when the payload describes playback that has already run out — the

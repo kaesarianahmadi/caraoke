@@ -85,21 +85,21 @@ enum WidgetResync {
                 title: playing.title, artist: playing.artist, album: playing.album, currentLine: "",
                 isPlaying: playing.isPlaying, progress: 0, status: status.rawValue,
                 lines: displayLines.map {
-                    SharedLyricLine(timeMs: $0.startMs, text: $0.text, translation: $0.translation)
+                    SharedLyricLine($0)
                 }, artworkData: cover?.data ?? (sameTrack ? original.artworkData : nil),
                 artworkColorHex: cover == nil && sameTrack ? original.artworkColorHex : cover?.hex,
                 source: "spotify"
             )
             if let track, track.widgetLines != track.lines {
                 payload.carPlayLines = track.widgetLines.map {
-                    SharedLyricLine(timeMs: $0.startMs, text: $0.text, translation: $0.translation)
+                    SharedLyricLine($0)
                 }
             }
         }
         let elapsedMs = playing.isPlaying ? max(0, Int(Date().timeIntervalSince(playing.capturedAt) * 1000)) : 0
         let position = SyncEngine.position(
-            atMs: max(0, playing.positionMs + elapsedMs + settings.lyricOffsetMs),
-            lines: payload.lines.map { LRCLine(timeMs: $0.timeMs, text: $0.text, translation: $0.translation) },
+            atMs: playing.positionMs + elapsedMs + settings.lyricOffsetMs,
+            lines: payload.lines.map { LRCLine(timeMs: $0.timeMs, text: $0.text, translation: $0.translation, endMs: $0.endMs) },
             durationMs: playing.durationMs, isPlaying: playing.isPlaying
         )
         payload.currentLine = position.currentLine ?? ""

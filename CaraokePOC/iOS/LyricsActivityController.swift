@@ -10,8 +10,7 @@ import os
 /// only explicit start/stop requests change its lifecycle.
 @MainActor
 final class CaraokeActivityController {
-    /// Rapid line changes are coalesced (never dropped) to one update per
-    /// this interval; the newest line always lands, at worst this late.
+    /// Coalesce rapid changes locally. ActivityKit controls actual delivery.
     /// Track changes and play/pause flips always send immediately.
     static let minLineUpdateInterval: TimeInterval = 0.25
 
@@ -25,6 +24,8 @@ final class CaraokeActivityController {
     private var throttle = ActivityUpdateThrottle(minInterval: CaraokeActivityController.minLineUpdateInterval)
     private var stateWatcher: Task<Void, Never>?
     private var pendingTask: Task<Void, Never>?
+    private var deliveryTask: Task<Void, Never>?
+    private var queuedContent: LyricsActivityAttributes.ContentState?
     private var pendingContent: LyricsActivityAttributes.ContentState?
     private var lastSentTrackKey: String?
     private var lastSentIsPlaying: Bool?
@@ -74,11 +75,7 @@ final class CaraokeActivityController {
         switch throttle.decide(critical: critical, now: Date()) {
         case .sendNow:
             cancelPendingUpdate() // superseded by newer content
-            Task { [weak self] in
-                guard self?.activity?.id == activity.id else { return }
-                await activity.update(ActivityContent(state: content,
-                                                      staleDate: Self.staleDate(for: snapshot, at: Date())))
-            }
+            submit(content, to: activity)
         case .coalesce(let fireIn):
             pendingContent = content
             armPendingUpdate(after: fireIn, on: activity)
@@ -111,8 +108,25 @@ final class CaraokeActivityController {
         reconcileLifecycle()
     }
 
-    /// Trailing edge of the throttle: deliver the newest coalesced content
-    /// once the spacing interval elapses, so no line change is ever lost.
+    // Never let a slow update finish after a newer seek, pause or track change.
+    private func submit(_ content: LyricsActivityAttributes.ContentState, to target: Activity<LyricsActivityAttributes>) {
+        queuedContent = content
+        guard deliveryTask == nil else { return }
+        deliveryTask = Task { [weak self] in
+            guard let self else { return }
+            while !Task.isCancelled, self.activity?.id == target.id, let next = self.queuedContent {
+                self.queuedContent = nil
+                await target.update(ActivityContent(state: next, staleDate: Self.staleDate(forContent: next)))
+            }
+            if !Task.isCancelled { self.deliveryTask = nil }
+        }
+    }
+
+    func flushDelivery() async {
+        await pendingTask?.value
+        await deliveryTask?.value
+    }
+
     private func armPendingUpdate(after delay: TimeInterval, on activity: Activity<LyricsActivityAttributes>) {
         guard pendingTask == nil else { return } // armed — content already replaced
         pendingTask = Task { [weak self] in
@@ -121,8 +135,7 @@ final class CaraokeActivityController {
             self.pendingContent = nil
             self.pendingTask = nil
             self.throttle.noteSent(now: Date())
-            await activity.update(ActivityContent(state: content,
-                                                  staleDate: Self.staleDate(forContent: content)))
+            self.submit(content, to: activity)
         }
     }
 
@@ -167,8 +180,8 @@ final class CaraokeActivityController {
         if let existing, Self.canReuse(existing) {
             attach(existing, snapshot: snapshot)
             if existing.activityState != .pending {
-                await existing.update(ActivityContent(state: Self.content(from: snapshot),
-                                                      staleDate: Self.staleDate(for: snapshot, at: Date())))
+                submit(Self.content(from: snapshot), to: existing)
+                await flushDelivery()
             }
             return
         }
@@ -245,7 +258,7 @@ final class CaraokeActivityController {
     }
 
     func reconcileDelivery() {
-        guard let activity, pendingTask == nil, Self.canReuse(activity) else { return }
+        guard let activity, pendingTask == nil, deliveryTask == nil, Self.canReuse(activity) else { return }
         let content = activity.content.state
         if policy.reconcile(trackKey: "\(content.title)|\(content.artist)", currentLine: content.currentLine,
                             status: content.status ?? "", isPlaying: content.isPlaying,
@@ -255,6 +268,9 @@ final class CaraokeActivityController {
     }
 
     private func detach() {
+        deliveryTask?.cancel()
+        deliveryTask = nil
+        queuedContent = nil
         stateWatcher?.cancel()
         stateWatcher = nil
         cancelPendingUpdate()

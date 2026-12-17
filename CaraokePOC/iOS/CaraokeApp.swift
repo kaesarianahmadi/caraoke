@@ -50,12 +50,10 @@ struct CaraokeApp: App {
                     .environment(\.legibilityWeight, .regular)
                 }
         }
-        // Activity.request is only legal in the foreground, so a ride left
-        // running while the activity was ended (or the app relaunched) gets it
-        // back the moment we come forward.
-        .onChange(of: scenePhase) { _, phase in
+        // Reconcile a persisted ride on cold launch as well as foreground return.
+        .onChange(of: scenePhase, initial: true) { _, phase in
             guard phase == .active else { return }
-            model.ensureActivity()
+            Task { await model.resumeRide() }
         }
     }
 }

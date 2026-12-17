@@ -183,16 +183,21 @@ final class RidePlaybackController: ObservableObject {
         audioKeeper.start()
     }
 
+    func reconcileActivity() {
+        guard isRunning else { return }
+        activity.reconcileDelivery()
+        engine.tick()
+    }
+
     /// Recheck the clock at least once a second during active playback.
     func tickForRefreshIntent() -> TimeInterval? {
         guard isRunning else { return nil }
         if coordinator.pin != .spotify {
             apple.refresh()
         }
+        reconcileActivity()
         // The smooth anchor may be hours older than the last successful poll.
         // SpotifySource owns polling, including rate limits, across intent wakes.
-        activity.reconcileDelivery()
-        engine.tick()
         return LiveRefreshSchedule.delay(nextBoundary: engine.nextBoundaryDelaySeconds(),
                                          playing: engine.anchor?.isPlaying == true)
     }
@@ -233,10 +238,6 @@ final class RidePlaybackController: ObservableObject {
     }
 
     private func wire() {
-        Task { @MainActor [weak self] in
-            let offset = await SharedWidgetStore.readSettings().lyricOffsetMs
-            self?.engine.setLyricOffsetMs(offset)
-        }
         coordinator.statePublisher
             .receive(on: DispatchQueue.main)
             .sink { [weak self] state in self?.handle(state) }
@@ -283,6 +284,14 @@ final class RidePlaybackController: ObservableObject {
             return
         }
         let isNewTrack = engine.anchor?.isSameTrack(as: state) != true
+        let prefetched: LyricTrack?
+        if isNewTrack, state.source == .spotify, let queued = chainedNext,
+           queued.title == state.title, queued.artist == state.artist,
+           queued.album == state.album, queued.durationMs == state.durationMs {
+            prefetched = chainedTrack
+        } else {
+            prefetched = nil
+        }
         let shouldFetch = isNewTrack || retryLyrics
         if shouldFetch {
             playbackGeneration &+= 1
@@ -295,6 +304,9 @@ final class RidePlaybackController: ObservableObject {
             lyricState = .loading
         }
         let gen = playbackGeneration
+        if let prefetched {
+            applyLyrics(prefetched)
+        }
         engine.apply(state)
         guard shouldFetch else {
             reanchorWidgetOnSeekIfNeeded()
@@ -319,6 +331,10 @@ final class RidePlaybackController: ObservableObject {
             }
         }
 
+        if prefetched?.hasWordTiming == true {
+            startChainFetch()
+            return
+        }
         let signature = TrackSignature(
             title: state.title, artist: state.artist,
             album: state.album, durationMs: state.durationMs
@@ -331,7 +347,7 @@ final class RidePlaybackController: ObservableObject {
                 do {
                     fetched = try await self.provider.lyrics(for: signature) { @MainActor [weak self] provisional in
                         guard let self, !Task.isCancelled, self.playbackGeneration == gen else { return }
-                        self.applyLyrics(provisional)
+                        if self.lastTrack == nil { self.applyLyrics(provisional) }
                     }
                 } catch {
                     guard !Task.isCancelled, self.playbackGeneration == gen else { return }
@@ -353,7 +369,7 @@ final class RidePlaybackController: ObservableObject {
                     }
                     return
                 }
-                if self.lastTrack != track { self.applyLyrics(track) }
+                if self.lastTrack == nil || track.hasWordTiming { self.applyLyrics(track) }
                 self.startChainFetch()
                 return
             }
@@ -378,7 +394,6 @@ final class RidePlaybackController: ObservableObject {
         artworkFetchTask?.cancel()
         chainTask?.cancel()
         engine.apply(nil)
-        engine.setLyrics([])
         lastTrack = nil
         chainedTrack = nil
         chainedNext = nil
@@ -408,12 +423,13 @@ final class RidePlaybackController: ObservableObject {
                   !Task.isCancelled, queued.durationMs > 0 else { return }
             let signature = TrackSignature(title: queued.title, artist: queued.artist,
                                            album: queued.album, durationMs: queued.durationMs)
+            async let artwork = UIImage.fetchWidgetArtwork(queued.artworkURL)
             guard let next = try? await self.provider.lyrics(for: signature),
                   !Task.isCancelled, !next.lines.isEmpty else { return }
-            let art = await UIImage.fetchWidgetArtwork(queued.artworkURL)
-            guard !Task.isCancelled else { return }
             self.chainedNext = queued
             self.chainedTrack = next
+            let art = await artwork
+            guard !Task.isCancelled else { return }
             self.chainedArtwork = art?.data
             self.chainedArtworkHex = art?.hex
             Self.log.info("chained next → \(queued.title, privacy: .public) (\(next.lines.count, privacy: .public) lines) art=\(art != nil, privacy: .public)")
@@ -474,7 +490,9 @@ final class RidePlaybackController: ObservableObject {
         if trackTitle != title { trackTitle = title }
         if trackArtist != artist { trackArtist = artist }
         if isPlayerPlaying != position.isPlaying { isPlayerPlaying = position.isPlaying }
-        onClockTick?(position.positionMs, anchor?.durationMs, state)
+        let playbackMs = max(0, position.positionMs - engine.lyricOffsetMs)
+        let durationMs = anchor?.durationMs
+        onClockTick?(playbackMs, anchor?.durationMs, state)
 
         let snapshot = LyricSnapshot(
             title: title,
@@ -485,9 +503,9 @@ final class RidePlaybackController: ObservableObject {
             nextLine: position.nextLine,
             upcomingLines: position.upcomingLines,
             isPlaying: position.isPlaying,
-            progress: position.trackProgress,
+            progress: durationMs.map { min(1, Double(playbackMs) / Double(max(1, $0))) } ?? 0,
             status: state,
-            positionMs: position.positionMs,
+            positionMs: playbackMs,
             durationMs: anchor?.durationMs,
             lineIndex: position.lineIndex,
             artworkColorHex: artworkColorHex
@@ -521,12 +539,8 @@ final class RidePlaybackController: ObservableObject {
                 - anchor.positionMs - engine.lyricOffsetMs
         }
 
-        var widgetLines = lastTrack?.lines.map {
-            SharedLyricLine(timeMs: $0.startMs, text: $0.text, translation: $0.translation)
-        } ?? []
-        var compact = lastTrack?.widgetLines.map {
-            SharedLyricLine(timeMs: $0.startMs, text: $0.text, translation: $0.translation)
-        } ?? []
+        var widgetLines = lastTrack?.lines.map { SharedLyricLine($0) } ?? []
+        var compact = lastTrack?.widgetLines.map { SharedLyricLine($0) } ?? []
         let spanMs = snapshot.durationMs ?? 0
         var nextStartMs = 0
         var nextDurationMs = 0
@@ -535,12 +549,8 @@ final class RidePlaybackController: ObservableObject {
         if let chained = chainedTrack, let queued = chainedNext,
            spanMs > 0, queued.durationMs > 0,
            let lastLine = widgetLines.last, lastLine.timeMs < spanMs {
-            widgetLines += chained.lines.map {
-                SharedLyricLine(timeMs: spanMs + $0.startMs, text: $0.text, translation: $0.translation)
-            }
-            compact += chained.widgetLines.map {
-                SharedLyricLine(timeMs: spanMs + $0.startMs, text: $0.text, translation: $0.translation)
-            }
+            widgetLines += chained.lines.map { SharedLyricLine($0, offset: spanMs) }
+            compact += chained.widgetLines.map { SharedLyricLine($0, offset: spanMs) }
             nextStartMs = spanMs
             nextDurationMs = queued.durationMs
             nextTitle = queued.title
@@ -688,7 +698,10 @@ final class RidePlaybackController: ObservableObject {
         } else {
             return
         }
-        Self.log.notice("widget self-heal: \(cause, privacy: .public) → reload")
-        scheduleWidgetReload(reason: "selfheal-\(cause)", kinds: SharedWidgetStore.Kind.lyricSurfaces)
+        // Rebuild from the current clock. Reusing the previous bake kept its
+        // exhausted end date and prevented subsequent coverage repairs.
+        Self.log.notice("widget self-heal: \(cause, privacy: .public)")
+        forceWidgetReload = true
+        engine.tick()
     }
 }

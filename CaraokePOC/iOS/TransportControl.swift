@@ -271,7 +271,7 @@ enum TransportControl {
             .compactMap { $0["url"] as? String }
             .first
         let queued = QueuedTrack(title: title,
-                                 artist: artists.joined(separator: ", "),
+                                 artist: artists.first ?? "",
                                  album: album,
                                  durationMs: next["duration_ms"] as? Int ?? 0,
                                  artworkURL: artworkURL)

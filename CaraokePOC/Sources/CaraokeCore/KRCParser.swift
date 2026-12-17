@@ -117,15 +117,16 @@ enum KRCParser {
         var usedWordTiming = false
         let limit = max(1, maxWords)
 
-        for row in filtered {
+        for (index, row) in filtered.enumerated() {
             let lineStart = fullLines.last.map { max($0.startMs + 1, row.startMs) } ?? row.startMs
             let lineEnd = max(lineStart + 1, row.endMs)
             fullLines.append(LyricLine(startMs: lineStart, text: row.fullText, endMs: lineEnd))
 
             let chunkLimit = row.isCJK ? limit * 2 : limit
+            let nextStart = index + 1 < filtered.count ? filtered[index + 1].startMs : Int.max
             if row.words.count >= 2,
                zip(row.words, row.words.dropFirst()).allSatisfy({ $0.startMs < $1.startMs }),
-               row.words.allSatisfy({ $0.startMs < lineEnd }) {
+               row.words.allSatisfy({ $0.startMs < min(lineEnd, nextStart) }) {
                 usedWordTiming = true
                 var chunkWords: [TimedWord] = []
                 for word in row.words {

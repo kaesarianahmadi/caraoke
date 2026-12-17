@@ -166,6 +166,8 @@ final class RideModeViewModel: ObservableObject {
             transportError = msg
         case .performed:
             transportError = nil
+            try? await Task.sleep(for: .milliseconds(350))
+            if !Task.isCancelled { await resyncIfRunning() }
         }
     }
 
@@ -392,12 +394,26 @@ final class RideModeViewModel: ObservableObject {
         activity.startIdle()
     }
 
+    func resumeRide() async {
+        guard isOn else { return }
+        ensureActivity()
+        await waitForActivityLifecycle()
+        guard isOn, !Task.isCancelled else { return }
+        realPlayback.reconcileActivity()
+        await activity.flushDelivery()
+    }
+
+    private(set) var lastRefreshPulse: Date?
+
     func pulseFromRefreshIntent() async -> TimeInterval? {
         guard isOn else { return nil }
         ensureActivity()
         await waitForActivityLifecycle()
         guard isOn, !Task.isCancelled else { return nil }
-        return realPlayback.tickForRefreshIntent()
+        lastRefreshPulse = Date()
+        let delay = realPlayback.tickForRefreshIntent()
+        await activity.flushDelivery()
+        return delay
     }
 
     func resyncIfRunning() async {
@@ -406,6 +422,7 @@ final class RideModeViewModel: ObservableObject {
         await waitForActivityLifecycle()
         guard isOn, !Self.useSimulatedPlayback else { return }
         await realPlayback.resync()
+        await activity.flushDelivery()
     }
 
     func refreshAppearanceSettings() {
@@ -440,6 +457,7 @@ final class RideModeViewModel: ObservableObject {
     }
 
     func stopRide() {
+        lastRefreshPulse = nil
         activity.endNow()
         guard isOn else { return }
         isOn = false

@@ -4,8 +4,8 @@ import Combine
 // Ported from DriveVerse `Core/Sync/SyncEngine.swift` (MIT © 2026 Praveet
 // Gupta, see THIRD_PARTY_NOTICES.md), adapted to Caraoke's NowPlayingState.
 //
-// Extrapolates playback position between source reports (Spotify only polls
-// every ~5 s; Apple Music's MediaPlayer poll is 1 s) and maps position to the
+// Extrapolates playback position between source reports (Spotify normally polls
+// every 2 s; Apple Music's MediaPlayer poll is 1 s) and maps position to the
 // current LRC line index. The clock is injected so every path is testable.
 
 struct LyricsPosition: Equatable {
@@ -136,7 +136,7 @@ final class SyncEngine {
             positionSubject.send(nil)
             return
         }
-        let pos = max(0, Self.extrapolatedPositionMs(anchor: anchor, at: now()) + lyricOffsetMs)
+        let pos = Self.extrapolatedPositionMs(anchor: anchor, at: now()) + lyricOffsetMs
         positionSubject.send(Self.position(
             atMs: pos, lines: lines,
             durationMs: anchor.durationMs, isPlaying: anchor.isPlaying
@@ -234,13 +234,13 @@ final class SyncEngine {
         // Outro handling: after the last line ends, roll it up into previous
         // and then scroll it off completely ("disappear high above the roof").
         if let index, index == lines.count - 1, !lines.isEmpty {
-            let lastStart = lines[index].timeMs
-            if pos >= lastStart + 10_000 {
+            let hideAt = Self.outroStart(start: lines[index].timeMs, end: lines[index].endMs)
+            if pos >= hideAt + 3_000 {
                 currentLine = nil
                 previous = []
                 nextLine = nil
                 upcoming = []
-            } else if pos >= lastStart + 7_000 {
+            } else if pos >= hideAt {
                 currentLine = nil
                 previous = [lines[index].text]
                 nextLine = nil
@@ -263,12 +263,17 @@ final class SyncEngine {
         return LyricsPosition(
             positionMs: pos, lineIndex: index,
             currentLine: currentLine,
-            currentTranslation: index.flatMap { lines[$0].translation },
+            currentTranslation: currentLine == nil ? nil : index.flatMap { lines[$0].translation },
             previousLines: previous,
             nextLine: nextLine,
             upcomingLines: upcoming,
             lineProgress: lineProgress, trackProgress: trackProgress,
             isPlaying: isPlaying
         )
+    }
+
+    static func outroStart(start: Int, end: Int?) -> Int {
+        guard let end, end > start else { return start + 7_000 }
+        return end + 800
     }
 }

@@ -14,6 +14,15 @@ struct RefreshLyricsIntent: LiveActivityIntent {
     init() {}
     init(sessionToken: Int) { self.sessionToken = sessionToken }
 
+#if !CARAOKE_WIDGET_EXTENSION
+    @MainActor static func continuation() async -> IntentResultContainer<String, Never, Never, Never> {
+        guard AppModel.shared.ride.isOn, !Task.isCancelled else { return .result(value: "stopped") }
+        let token = await SharedWidgetStore.beginRefreshSession()
+        guard token != 0, AppModel.shared.ride.isOn else { return .result(value: "stopped") }
+        return .result(value: String(token), opensIntent: RefreshLyricsIntent(sessionToken: token))
+    }
+#endif
+
     func perform() async throws -> IntentResultContainer<String, Never, Never, Never> {
 #if !CARAOKE_WIDGET_EXTENSION
         let log = Logger(subsystem: "com.caraoke.poc", category: "widgetintent")
@@ -22,12 +31,13 @@ struct RefreshLyricsIntent: LiveActivityIntent {
         let deadline = clock.now.advanced(by: .seconds(8))
         log.notice("refresh window entered")
         repeat {
+            let sampledAt = clock.now
             guard !Task.isCancelled, await SharedWidgetStore.isRefreshSessionActive(token: sessionToken),
                   let delay = await AppModel.shared.ride.pulseFromRefreshIntent() else {
                 return .result(value: "stopped")
             }
             do {
-                try await clock.sleep(until: min(deadline, clock.now.advanced(by: .seconds(delay))))
+                try await clock.sleep(until: min(deadline, sampledAt.advanced(by: .seconds(delay))))
             } catch {
                 log.notice("refresh window cancelled")
                 return .result(value: "stopped")

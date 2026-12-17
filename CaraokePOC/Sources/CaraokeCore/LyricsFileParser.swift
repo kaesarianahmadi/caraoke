@@ -38,20 +38,21 @@ enum LyricsFileParser {
         var usedWordTiming = false
         for (index, line) in lines.enumerated() {
             let next = index + 1 < lines.count ? lines[index + 1].start_ms : nil
-            guard line.start_ms >= 0, next.map({ $0 > line.start_ms }) ?? true,
-                  line.end_ms.map({ end in end >= line.start_ms && (next.map { end <= $0 } ?? true) }) ?? true else { return nil }
+            guard (0...86_400_000).contains(line.start_ms), next.map({ $0 > line.start_ms }) ?? true,
+                  line.end_ms.map({ end in end >= line.start_ms && end <= 86_400_000 && (next.map { end <= $0 } ?? true) }) ?? true else { return nil }
             fullLines.append(LyricLine(startMs: line.start_ms, text: line.text, endMs: line.end_ms))
             let words = line.words ?? []
             let valid = words.count >= 2 && words.count <= 500 &&
                 words.map(\.text).joined() == line.text &&
                 words[0].start_ms == line.start_ms &&
-                zip(words, words.dropFirst()).allSatisfy { $0.start_ms < $1.start_ms } &&
+                (words.last?.start_ms ?? 0) > line.start_ms &&
+                zip(words, words.dropFirst()).allSatisfy { $0.start_ms <= $1.start_ms } &&
                 words.allSatisfy { word in
                     let parts = word.text.split(whereSeparator: { $0.isWhitespace })
-                    return parts.count <= 1 && word.start_ms >= line.start_ms &&
+                    return parts.count == 1 && word.start_ms >= line.start_ms && word.start_ms <= 86_400_000 &&
                         (line.end_ms.map { word.start_ms <= $0 } ?? true) &&
                         (next.map { word.start_ms < $0 } ?? true) &&
-                        (word.end_ms.map { $0 >= word.start_ms } ?? true)
+                        (word.end_ms.map { $0 >= word.start_ms && $0 <= (line.end_ms ?? next ?? 86_400_000) } ?? true)
                 }
             guard valid else {
                 result.append(LyricLine(startMs: line.start_ms, text: line.text, endMs: line.end_ms))
@@ -63,9 +64,12 @@ enum LyricsFileParser {
             var chunkStart = line.start_ms
             var chunkEnd: Int? = nil
             var count = 0
-            for word in words {
+            for (i, word) in words.enumerated() {
                 let startsWord = chunk.isEmpty || chunk.last?.isWhitespace == true || word.text.first?.isWhitespace == true
-                if startsWord && count == limit {
+                // Keep simultaneous words together, even across a phrase boundary.
+                let tiedNext = i + 1 < words.count && words[i + 1].start_ms == word.start_ms
+                if i > 0 && startsWord && word.start_ms > chunkStart && word.start_ms != words[i - 1].start_ms &&
+                    (count >= limit || (tiedNext && count == limit - 1)) {
                     result.append(LyricLine(startMs: chunkStart, text: chunk.trimmingCharacters(in: .whitespacesAndNewlines), endMs: chunkEnd))
                     chunk = ""
                     chunkStart = word.start_ms
@@ -75,7 +79,7 @@ enum LyricsFileParser {
                 if chunk.isEmpty { chunkStart = word.start_ms }
                 if startsWord { count += 1 }
                 chunk += word.text
-                if let we = word.end_ms { chunkEnd = we }
+                chunkEnd = word.end_ms
             }
             if !chunk.isEmpty {
                 result.append(LyricLine(startMs: chunkStart, text: chunk.trimmingCharacters(in: .whitespacesAndNewlines), endMs: chunkEnd ?? line.end_ms))

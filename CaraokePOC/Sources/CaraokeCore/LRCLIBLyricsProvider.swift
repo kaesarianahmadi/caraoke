@@ -62,15 +62,14 @@ actor LRCLIBLyricsProvider: LyricsRepository {
         let signature = TrackMatcher.signature(title: track.title, artist: track.artist, durationMs: track.durationMs)
         let key = "lrclib|" + signature
 
-        if let entry = cache.retrieve(for: key), cache.isFresh(entry, now: now()),
-           let lyrics = try Self.parseLyrics(from: entry.body) {
+        let entry = cache.retrieve(for: key)
+        let cached = entry.flatMap { try? Self.parseLyrics(from: $0.body) }
+        if let entry, cache.isFresh(entry, now: now()), let lyrics = cached {
             return lyrics
         }
 
         if let until = nextAllowedRequestAt, now() < until {
-            if let entry = cache.retrieve(for: key) {
-                return try Self.parseLyrics(from: entry.body)
-            }
+            if let cached { return cached }
             throw LyricsError.rateLimited(until: until)
         }
 
@@ -88,7 +87,14 @@ actor LRCLIBLyricsProvider: LyricsRepository {
             // for a verified word-synced YAML entry (or synced fallback on miss).
             let searchBody: Data?
             if lineOnlyExact != nil {
-                searchBody = try? await fetchSearch(track, requireWordSync: true)
+                do {
+                    searchBody = try await fetchSearch(track, requireWordSync: true)
+                } catch {
+                    try Task.checkCancellation()
+                    if case LyricsError.rateLimited(let until) = error { nextAllowedRequestAt = until }
+                    // An interrupted upgrade must not cache line-only data for 30 days.
+                    return lineOnlyExact?.track
+                }
             } else {
                 searchBody = try await fetchSearch(track, requireWordSync: false)
             }
@@ -101,18 +107,11 @@ actor LRCLIBLyricsProvider: LyricsRepository {
                 return exact.track
             }
             return nil
-        } catch let error as LyricsError {
-            if case .rateLimited(let until) = error {
-                nextAllowedRequestAt = until
-                if let entry = cache.retrieve(for: key) {
-                    return try Self.parseLyrics(from: entry.body)
-                }
-            }
-            throw error
         } catch {
-            if let entry = cache.retrieve(for: key) {
-                return try Self.parseLyrics(from: entry.body)
-            }
+            try Task.checkCancellation()
+            if case LyricsError.rateLimited(let until) = error { nextAllowedRequestAt = until }
+            if let cached { return cached }
+            if let error = error as? LyricsError { throw error }
             throw LyricsError.network(error)
         }
     }
@@ -185,7 +184,11 @@ actor LRCLIBLyricsProvider: LyricsRepository {
               let list = try? JSONDecoder().decode([TrackResponse].self, from: data)
         else { return nil }
 
-        let matching = list.filter { $0.matches(track) }
+        var matching = list.filter { $0.matches(track) }
+        if let duration = track.durationMs, duration > 0 {
+            let seconds = Double(duration) / 1000
+            matching.sort { abs(($0.duration ?? 0) - seconds) < abs(($1.duration ?? 0) - seconds) }
+        }
         for response in matching where response.hasWordSync == true || response.syncedLyrics?.contains("<") == true {
             let encoded = try JSONEncoder().encode(response)
             if let parsed = try Self.parseLyrics(from: encoded), parsed.hasWordTiming { return encoded }
@@ -236,7 +239,7 @@ actor LRCLIBLyricsProvider: LyricsRepository {
         let object = try JSONDecoder().decode(TrackResponse.self, from: body)
         guard !(object.instrumental ?? false) else { return nil }
         if object.hasWordSync == true, let yaml = object.lyricsfile,
-           let timed = LyricsFileParser.parse(yaml) {
+           let timed = LyricsFileParser.parse(yaml), timed.hasWordTiming || object.syncedLyrics?.isEmpty != false {
             return timed
         }
         guard let synced = object.syncedLyrics, !synced.isEmpty else { return nil }

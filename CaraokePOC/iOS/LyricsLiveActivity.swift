@@ -1,5 +1,6 @@
 import SwiftUI
 import WidgetKit
+import AppIntents
 
 /// The Live Activity widget. One `ActivityConfiguration` for the Lock Screen
 /// banner plus the Dynamic Island; `.supplementalActivityFamilies([.small])`
@@ -59,7 +60,18 @@ private struct FamilyAdaptiveTile: View {
     @Environment(\.activityFamily) private var activityFamily
 
     var body: some View {
-        let resolvedStatus: LyricStatus = context.isStale ? .stale : status(of: context.state)
+        if context.isStale {
+            Button(intent: ResyncWidgetIntent()) {
+                tile(status: .stale).contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel("Resync lyrics")
+        } else {
+            tile(status: status(of: context.state))
+        }
+    }
+
+    private func tile(status resolvedStatus: LyricStatus) -> some View {
         CompactLyricsView(
             currentLine: context.state.currentLine,
             previousLines: context.state.previousLines ?? [],

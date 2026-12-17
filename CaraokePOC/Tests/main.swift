@@ -555,6 +555,15 @@ final class TestRunner {
             let rWord = awaitLyrics { try await providerWord.lyrics(for: sig) }
             check("lrclibWordSyncSingleRequest", rWord.value?.hasWordTiming == true && MockURLProtocol.requestCount == 1)
             check("lrclibWordSyncEndMs", rWord.value?.lines.first?.endMs == 2500)
+            MockURLProtocol.reset()
+            let flaky = makeProvider(cacheDir: FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString))
+            MockURLProtocol.handler = { request in
+                if request.url?.path == "/api/get" { return (MockURLProtocol.httpResponse(200), syncedJSON) }
+                throw URLError(.timedOut)
+            }
+            check("partialSearchKeepsLines", awaitLyrics { try await flaky.lyrics(for: sig) }.value?.lines.count == 2)
+            MockURLProtocol.handler = { _ in (MockURLProtocol.httpResponse(200), wordSyncedJSON) }
+            check("failedUpgradeDoesNotPoisonCache", awaitLyrics { try await flaky.lyrics(for: sig) }.value?.hasWordTiming == true)
 
             // /api/get line-only + /api/search hasWordSync YAML → upgrades to word timing!
             MockURLProtocol.reset()
@@ -915,6 +924,15 @@ final class TestRunner {
             checkEqual("widgetEntryNextLine", advancing.first?.nextLine, "three")
             checkEqual("widgetEntryPrevious", advancing.first?.previousLines, ["one"])
             checkEqual("widgetEntryFirstDateIsNow", advancing.first?.date, start)
+            let preRoll = WidgetTimelineBuilder.entries(for: payload(lines: lines, startedSecondsAgo: -0.5), now: start)
+            checkEqual("widgetDelaysZeroTimeLyric", preRoll.first?.currentLine, "")
+            checkEqual("widgetDelayedStart", preRoll.dropFirst().first?.date, start.addingTimeInterval(0.5))
+            let held = [SharedLyricLine(timeMs: 0, text: "held note", endMs: 12000)]
+            let heldEntries = WidgetTimelineBuilder.entries(for: payload(lines: held, startedSecondsAgo: 11), now: start, includeOutro: true)
+            checkEqual("widgetHeldFinalNote", heldEntries.first?.currentLine, "held note")
+            let outro = WidgetTimelineBuilder.entries(for: payload(lines: held, startedSecondsAgo: 13), now: start, includeOutro: true)
+            checkEqual("widgetNoOutroResurrection", outro.first?.currentLine, "")
+            checkEqual("widgetOutroPrevious", outro.first?.previousLines, ["held note"])
             checkEqual("widgetEntrySecondDate",
                        advancing.last?.date,
                        Date(timeIntervalSince1970: start.timeIntervalSince1970 + 4))
@@ -1488,6 +1506,10 @@ final class TestRunner {
             checkEqual("fullLinesPreserved", track?.lines.map(\.text), ["one two three four five six", "next"])
             checkEqual("wordPhraseText", track?.compactPhrases.map(\.text), ["one two three four", "five six", "next"])
             checkEqual("wordPhraseSourceTimes", track?.compactPhrases.map(\.startMs), [1000, 3300, 6000])
+            let tied = yaml.replacingOccurrences(of: "start_ms: 3300", with: "start_ms: 2100")
+            let tiedTrack = LyricsFileParser.parse(tied)
+            checkEqual("tiedWordsStayTogether", tiedTrack?.compactPhrases.map(\.text), ["one two three", "four five six", "next"])
+            checkEqual("tiedWordsKeepSourceClock", tiedTrack?.compactPhrases.map(\.startMs), [1000, 2100, 6000])
             let compactTrack = track.map { LyricTrack(lines: $0.compactPhrases, hasWordTiming: $0.hasWordTiming) }
             checkEqual("wordPhraseBeforeBoundary", compactTrack?.line(at: 3299)?.text, "one two three four")
             checkEqual("wordPhraseAtBoundary", compactTrack?.line(at: 3300)?.text, "five six")
@@ -1529,6 +1551,11 @@ final class TestRunner {
             let dense = LyricTrack(lines: [LyricLine(startMs: 0, text: "full")],
                                    compactPhrases: (0..<100).map { LyricLine(startMs: $0 * 500, text: "part") }, hasWordTiming: true)
             checkEqual("widgetPreservesCoverage", dense.widgetLines, dense.lines)
+            let verses = (0..<40).map { LyricLine(startMs: $0 * 2000, text: "verse \($0)") }
+            let phrases = (0..<80).map { LyricLine(startMs: $0 * 1000, text: "word \($0)") }
+            let mixed = LyricTrack(lines: verses, compactPhrases: phrases, hasWordTiming: true).widgetLines
+            checkEqual("denseUsesSpareEntries", mixed.count, 76)
+            check("denseCoversEveryVerse", Set(verses.map(\.startMs)).isSubset(of: Set(mixed.map(\.startMs))))
             checkEqual("enhancedLRCCompactPhrases", track?.compactDisplayLines.map(\.text), [
                 "One two three four",
                 "five six",
@@ -1581,6 +1608,9 @@ final class TestRunner {
             var delivery = ActivityUpdatePolicy()
             let now = Date()
             delivery.seed(trackKey: "A", lineIndex: 1, isPlaying: true, currentLine: "line")
+            check("refreshRestartOnColdLaunch", LiveRefreshSchedule.needsRestart(lastPulse: nil, now: now))
+            check("refreshRetainHealthyChain", !LiveRefreshSchedule.needsRestart(lastPulse: now.addingTimeInterval(-3), now: now))
+            check("refreshReplaceStalledChain", LiveRefreshSchedule.needsRestart(lastPulse: now.addingTimeInterval(-7), now: now))
             check("retryRejectedActivity", delivery.reconcile(trackKey: "A", currentLine: "old", status: "", isPlaying: true, stale: false, now: now))
             check("retrySameLine", delivery.shouldUpdate(trackKey: "A", lineIndex: 1, isPlaying: true, currentLine: "line"))
             check("noRetryStorm", !delivery.reconcile(trackKey: "A", currentLine: "old", status: "", isPlaying: true, stale: true, now: now))
@@ -1672,6 +1702,15 @@ final class TestRunner {
             check("kugouFetchTwoRequests", MockURLProtocol.requestCount == 2)
             let kr2 = awaitLyrics { try await kugou.lyrics(for: kSig) }
             check("kugouCacheHitSkipsNetwork", kr2.value?.hasWordTiming == true && MockURLProtocol.requestCount == 2)
+            MockURLProtocol.reset()
+            let candidates = Data(String(decoding: searchBody, as: UTF8.self).replacingOccurrences(of: "\"duration\":0", with: "\"duration\":200000").utf8)
+            MockURLProtocol.handler = { request in
+                if request.url?.path.contains("search") == true { return (MockURLProtocol.httpResponse(200), candidates) }
+                if request.url?.query?.contains("id=88") == true { return (MockURLProtocol.httpResponse(200), Data("{}".utf8)) }
+                return (MockURLProtocol.httpResponse(200), downloadBody)
+            }
+            let alternate = KugouLyricsProvider(session: MockURLProtocol.makeSession(), cache: nil)
+            check("kugouSecondCandidateRecoversBadDownload", awaitLyrics { try await alternate.lyrics(for: kSig) }.value?.hasWordTiming == true && MockURLProtocol.requestCount == 3)
 
             // 3-way FallbackLyricsProvider: Kugou KRC word-timed beats LRCLIB 404 & YTM 404
             MockURLProtocol.reset()
@@ -1707,6 +1746,16 @@ final class TestRunner {
             let upgrade = awaitLyrics { try await slow.lyrics(for: kSig) { provisional.append($0) } }
             check("earlyLineBeforeSlowWordResult", provisional.count == 1 && provisional.first == first)
             check("slowWordTimingReplacesLines", upgrade.value == parsed && upgrade.value?.hasWordTiming == true)
+            let exact = LRCParser.parseTrack("[00:01]<00:01>One <00:02>two")
+            let race = FallbackLyricsProvider(lrclib: DelayedProvider(result: exact, delayMs: 40),
+                                              kugou: DelayedProvider(result: parsed, delayMs: 0),
+                                              ytm: DelayedProvider(result: nil, delayMs: 5))
+            checkEqual("consistentWordSource", awaitLyrics { try await race.lyrics(for: kSig) }.value, exact)
+            let outside = LRCParser.parseTrack("[04:01]<04:01>Wrong <04:02>version")
+            let mismatch = FallbackLyricsProvider(lrclib: DelayedProvider(result: outside, delayMs: 20),
+                                                  kugou: DelayedProvider(result: parsed, delayMs: 0),
+                                                  ytm: DelayedProvider(result: first, delayMs: 5))
+            checkEqual("rejectOutOfRangeWordSource", awaitLyrics { try await mismatch.lyrics(for: kSig) }.value, parsed)
         }
 
         // MARK: LyricLine.endMs bounding + SyncEngine instrumental gap clearing
@@ -1759,6 +1808,10 @@ final class TestRunner {
             checkEqual("syncImminentBoundaryNotSkipped", engine.nextBoundaryDelaySeconds(), 0.05)
             engine.setLyricOffsetMs(-2500)
             checkEqual("syncNegativeOffsetIncludesPreRoll", engine.nextBoundaryDelaySeconds(), 1.5)
+            engine.setLyrics([LRCLine(timeMs: 0, text: "held", endMs: 12000)])
+            check("negativeOffsetDelaysFirstWord", engine.positionSubject.value?.currentLine == nil)
+            checkEqual("heldVocalSurvivesSevenSeconds", SyncEngine.position(atMs: 11000, lines: engine.lines, durationMs: 60000, isPlaying: true).currentLine, "held")
+            check("vocalEndsAfterGrace", SyncEngine.position(atMs: 12800, lines: engine.lines, durationMs: 60000, isPlaying: true).currentLine == nil)
 
             // SharedWidgetSettings preserves legacy JSON missing vinylMotion & round-trips new modes
             let legacyJSON = Data("{\"theme\":\"pitchBlack\",\"coverStyle\":\"vinyl\",\"boldText\":false,\"debugStamp\":false,\"lyricOffsetMs\":250}".utf8)

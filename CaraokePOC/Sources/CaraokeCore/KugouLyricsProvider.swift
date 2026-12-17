@@ -46,17 +46,23 @@ final class KugouLyricsProvider: LyricsRepository {
             return parsed
         }
 
-        guard let candidate = try await searchCandidate(for: track) else { return nil }
-        guard let b64 = try await downloadKRC(id: candidate.id, accesskey: candidate.accesskey) else { return nil }
-        guard let parsed = KRCParser.parse(base64Content: b64, title: track.title, artist: track.artist) else { return nil }
-
-        if let cache, let data = b64.data(using: .utf8) {
-            cache.store(data, for: key)
+        let matches = try await searchCandidates(for: track)
+        var lineOnly: LyricTrack?
+        for candidate in matches.prefix(2) {
+            try Task.checkCancellation()
+            guard let b64 = try await downloadKRC(id: candidate.id, accesskey: candidate.accesskey),
+                  let parsed = KRCParser.parse(base64Content: b64, title: track.title, artist: track.artist) else { continue }
+            guard parsed.hasWordTiming else {
+                if lineOnly == nil { lineOnly = parsed }
+                continue
+            }
+            cache?.store(Data(b64.utf8), for: key)
+            return parsed
         }
-        return parsed
+        return lineOnly
     }
 
-    private func searchCandidate(for track: TrackSignature) async throws -> Candidate? {
+    private func searchCandidates(for track: TrackSignature) async throws -> [Candidate] {
         let primary = TrackMatcher.primaryArtist(track.artist)
         let keyword = primary.isEmpty ? track.title : "\(primary) - \(track.title)"
         var components = URLComponents(url: base.appendingPathComponent("search"), resolvingAgainstBaseURL: false)!
@@ -70,7 +76,7 @@ final class KugouLyricsProvider: LyricsRepository {
             items.append(URLQueryItem(name: "duration", value: String(ms)))
         }
         components.queryItems = items
-        guard let url = components.url else { return nil }
+        guard let url = components.url else { return [] }
 
         var req = URLRequest(url: url)
         req.timeoutInterval = timeout
@@ -80,7 +86,7 @@ final class KugouLyricsProvider: LyricsRepository {
         guard (resp as? HTTPURLResponse)?.statusCode == 200,
               let decoded = try? JSONDecoder().decode(SearchResponse.self, from: data),
               let candidates = decoded.candidates, !candidates.isEmpty else {
-            return nil
+            return []
         }
 
         let matched = candidates.filter { cand in
@@ -93,20 +99,11 @@ final class KugouLyricsProvider: LyricsRepository {
             return true
         }
 
-        return matched.max { lhs, rhs in
-            let lScore = scoreCandidate(lhs, wantedDurationMs: track.durationMs)
-            let rScore = scoreCandidate(rhs, wantedDurationMs: track.durationMs)
-            return lScore < rScore
+        return matched.sorted { lhs, rhs in
+            if let ms = track.durationMs, let a = lhs.duration, let b = rhs.duration,
+               ms > 0, abs(a - ms) != abs(b - ms) { return abs(a - ms) < abs(b - ms) }
+            return (lhs.score ?? 0) > (rhs.score ?? 0)
         }
-    }
-
-    private func scoreCandidate(_ cand: Candidate, wantedDurationMs: Int?) -> Int {
-        var points = cand.score ?? 0
-        if let wanted = wantedDurationMs, wanted > 0, let dur = cand.duration, dur > 0 {
-            let diffSec = abs(dur - wanted) / 1000
-            points += max(0, 20 - diffSec * 2)
-        }
-        return points
     }
 
     private func downloadKRC(id: String, accesskey: String) async throws -> String? {

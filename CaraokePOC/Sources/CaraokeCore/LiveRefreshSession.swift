@@ -7,6 +7,14 @@ struct LiveRefreshState: Codable, Equatable, Sendable {
 }
 
 enum LiveRefreshSchedule {
+    /// Reuse a healthy chain on transport taps. A saved token alone cannot
+    /// distinguish an active intent from one that iOS stopped dispatching.
+    static func needsRestart(lastPulse: Date?, now: Date) -> Bool {
+        guard let lastPulse else { return true }
+        let age = now.timeIntervalSince(lastPulse)
+        return age < 0 || age > 6
+    }
+
     // Recheck the live clock after a seek, track change or late lyrics fetch.
     static func delay(nextBoundary: TimeInterval?, playing: Bool) -> TimeInterval {
         let ceiling = playing ? 1.0 : 3.0
