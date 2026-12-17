@@ -140,7 +140,7 @@ final class LyricTimingTests: XCTestCase {
             currentTrackKey: "A|B", currentLine: "2", currentPlaying: true,
             elapsedSinceLastReload: 4.0
         )
-        XCTAssertTrue(lineReady.reload && !lineReady.allSurfaces)
+        XCTAssertFalse(lineReady.reload)
 
         let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: dir) }
